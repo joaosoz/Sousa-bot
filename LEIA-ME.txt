@@ -1,0 +1,18 @@
+# Bot Discord modularizado
+
+## Estrutura
+- `main.py`: inicializa o bot e importa os módulos.
+- `bot/sistemas/core.py`: funções, classes, configurações, banco de dados e instância do bot.
+- `bot/sistemas/eventos.py`: eventos do Discord.
+- `bot/comandos/`: comandos slash separados por categoria.
+- `Background/`: imagens de background.
+- `modelos/`: layouts/modelos.
+- `bot_data.json` e `ticket_config.json`: dados persistentes (criados pelo bot quando necessário).
+
+## Executar no Pydroid 3
+1. Extraia todo o ZIP para uma pasta.
+2. Instale as dependências: `pip install -r requirements.txt`.
+3. Abra `token.txt` e substitua o texto pelo token NOVO do bot.
+4. Execute `main.py` que fica na raiz da pasta extraída.
+
+Não compartilhe o token. Como o arquivo original continha um token embutido, revogue-o no Discord Developer Portal e use um token novo.
