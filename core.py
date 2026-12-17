@@ -1,4 +1,5 @@
 import asyncio
+import ast
 import datetime
 import io
 import json
@@ -6,6 +7,7 @@ import os
 import random
 import re
 import urllib.request
+from zoneinfo import ZoneInfo
 from typing import Optional
 import discord
 from discord import app_commands
@@ -29,6 +31,14 @@ RARIDADES_INFO: dict[str, dict] = {
         "preco": 250,
         "compravel": True,
         "icone": "⬜",
+    },
+    "incomum": {
+        "nome": "Incomum",
+        "cor_hex": "#22C55E",
+        "cor_rgb": (34, 197, 94),
+        "preco": 400,
+        "compravel": True,
+        "icone": "🟩",
     },
     "raro": {
         "nome": "Raro",
@@ -69,6 +79,14 @@ RARIDADES_INFO: dict[str, dict] = {
         "preco": 0,
         "compravel": False,
         "icone": "🌑",
+    },
+    "especial": {
+        "nome": "Especial",
+        "cor_hex": "#F97316",
+        "cor_rgb": (249, 115, 22),
+        "preco": 0,
+        "compravel": True,
+        "icone": "🎟️",
     },
 }
 TEMAS_PADRAO: dict[str, dict] = {
@@ -442,6 +460,38 @@ xp_cooldowns: dict[tuple[int, int], float] = {}
 sorteio_tasks: dict[str, asyncio.Task] = {}
 def _is_dono_bot(user_id: int) -> bool:
     return int(user_id) == DONO_BOT_ID
+
+# Permissões da equipe: nível 1 é o mais alto (abaixo do dono).
+# O dono mantém acesso irrestrito; equipe nunca gerencia a própria equipe.
+NIVEIS_COMANDOS_EQUIPE = {
+    "servidores-bot": 7,
+    "criar-background": 2,
+    "tema": 2,
+    "criar-layout": 2,
+    "dar-item": 3,
+    "loja-config": 3,
+    "editar-aura-coin": 3,
+    "drop": 4,
+    "taxar": 3,
+    "reservas": 3,
+    "ger-cupom": 4,
+    "servidores-taxa": 7,
+    "resgatar-reserva": 4,
+}
+def _tem_acesso_comando(user_id: int, comando: str) -> bool:
+    if _is_dono_bot(user_id):
+        return True
+    nivel_minimo = NIVEIS_COMANDOS_EQUIPE.get(str(comando).lower())
+    if nivel_minimo is None:
+        return False
+    try:
+        with open("equipe.json", "r", encoding="utf-8") as arq:
+            equipe = json.load(arq)
+        membro = equipe.get("membros", {}).get(str(int(user_id)), {})
+        nivel = int(membro.get("nivel", 99))
+        return bool(membro.get("ativo")) and nivel <= nivel_minimo
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
 def obter_catalogo_temas() -> dict[str, dict]:
     catalogo = dados_bot.setdefault("temas_catalogo", {})
     for t_chave, t_info in TEMAS_PADRAO.items():
@@ -596,11 +646,140 @@ def obter_titulo_catalogo(chave_ou_nome: str) -> Optional[dict]:
     return None
 def get_server_cfg(guild_id: int) -> dict:
     return dados_bot["servers"].setdefault(str(guild_id), {})
+
+
+def obter_config_taxa(guild_id: int) -> dict:
+    cfg = get_server_cfg(guild_id)
+    taxa = cfg.setdefault("taxa_loja", {"ativo": False, "percentual": 0.0})
+    taxa.setdefault("ativo", False)
+    taxa.setdefault("percentual", 0.0)
+    return taxa
+
+def obter_reserva_guild(guild_id: int) -> dict:
+    cfg = get_server_cfg(guild_id)
+    reserva = cfg.setdefault("reserva_loja", {"saldo": 0, "total_arrecadado": 0, "compras": 0})
+    reserva.setdefault("saldo", 0)
+    reserva.setdefault("total_arrecadado", 0)
+    reserva.setdefault("compras", 0)
+    return reserva
+
+def obter_cupom_pendente(user_id: int) -> Optional[dict]:
+    pendentes = dados_bot.setdefault("cupons_usuarios", {})
+    registro = pendentes.get(str(user_id))
+    if not isinstance(registro, dict):
+        return None
+    expira_em = registro.get("expira_em")
+    if expira_em and int(expira_em) <= int(datetime.datetime.now(datetime.timezone.utc).timestamp()):
+        pendentes.pop(str(user_id), None)
+        salvar_json(ARQUIVO_DADOS, dados_bot)
+        return None
+    return registro
+
+def aplicar_cupom_pendente(user_id: int, subtotal: int) -> tuple[int, int, Optional[str]]:
+    registro = obter_cupom_pendente(user_id)
+    if not isinstance(registro, dict):
+        return int(subtotal), 0, None
+    desconto = max(0, min(100, float(registro.get("desconto", 0))))
+    abatimento = int(int(subtotal) * desconto / 100)
+    nome = str(registro.get("nome", "Cupom"))
+    return max(0, int(subtotal) - abatimento), abatimento, nome
+
+def consumir_cupom_pendente(user_id: int) -> Optional[dict]:
+    return dados_bot.setdefault("cupons_usuarios", {}).pop(str(user_id), None)
+
+def _nivel_equipe(user_id: int) -> Optional[int]:
+    if _is_dono_bot(user_id):
+        return 0
+    try:
+        with open("equipe.json", "r", encoding="utf-8") as arq:
+            equipe = json.load(arq)
+        membro = equipe.get("membros", {}).get(str(int(user_id)), {})
+        if membro.get("ativo"):
+            return int(membro.get("nivel", 99))
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        pass
+    return None
+
+def _tem_acesso_equipe_ate(user_id: int, nivel_maximo: int) -> bool:
+    nivel = _nivel_equipe(user_id)
+    return nivel is not None and nivel <= int(nivel_maximo)
 def get_econ_user(guild_id: int, user_id: int) -> dict:
     """Carteira global: o saldo pertence ao usuário, não a uma guilda."""
     return dados_bot.setdefault("economy_global", {}).setdefault(
         str(user_id), {"aura": 0, "last_daily": "", "last_work": ""}
     )
+
+def registrar_estatistica_conquista(user_id: int, campo: str, quantidade: int = 1) -> None:
+    """Acumula estatísticas persistentes usadas pelos requisitos de conquistas."""
+    if int(quantidade) <= 0:
+        return
+    stats = dados_bot.setdefault("conquistas_stats", {}).setdefault(
+        str(int(user_id)), {}
+    )
+    stats[campo] = int(stats.get(campo, 0) or 0) + int(quantidade)
+    salvar_json(ARQUIVO_DADOS, dados_bot)
+    try:
+        bot.dispatch("conquista_verificar", int(user_id))
+    except Exception:
+        pass
+
+
+def registrar_transacao(
+    user_id: int,
+    categoria: str,
+    valor: int,
+    direcao: str,
+    descricao: str,
+    guild_id: Optional[int] = None,
+    outro_user_id: Optional[int] = None,
+) -> None:
+    """Registra uma movimentação de Aura Coin no histórico global do usuário."""
+    if int(valor) <= 0:
+        return
+    registro = {
+        "timestamp": int(datetime.datetime.now(datetime.timezone.utc).timestamp()),
+        "categoria": str(categoria),
+        "valor": int(valor),
+        "direcao": "entrada" if direcao == "entrada" else "saida",
+        "descricao": str(descricao)[:350],
+        "guild_id": int(guild_id) if guild_id else None,
+        "outro_user_id": int(outro_user_id) if outro_user_id else None,
+    }
+    historico = dados_bot.setdefault("transacoes_aura", {}).setdefault(str(user_id), [])
+    historico.append(registro)
+
+    # Resumo permanente: os totais não se perdem quando o histórico detalhado
+    # atinge o limite de retenção de 5.000 movimentações.
+    resumo = dados_bot.setdefault("resumo_transacoes_aura", {}).setdefault(
+        str(user_id),
+        {"ganho_total": 0, "gasto_total": 0, "ganho_individual": 0,
+         "gasto_individual": 0, "gasto_compra_individual": 0},
+    )
+    if registro["direcao"] == "entrada":
+        resumo["ganho_total"] = int(resumo.get("ganho_total", 0)) + int(valor)
+        resumo["ganho_individual"] = max(int(resumo.get("ganho_individual", 0)), int(valor))
+    else:
+        resumo["gasto_total"] = int(resumo.get("gasto_total", 0)) + int(valor)
+        resumo["gasto_individual"] = max(int(resumo.get("gasto_individual", 0)), int(valor))
+        if str(categoria).lower() == "compras":
+            resumo["gasto_compra_individual"] = max(
+                int(resumo.get("gasto_compra_individual", 0)), int(valor)
+            )
+
+    # Métricas adicionais de conquistas, acumuladas independentemente do histórico limitado.
+    stats = dados_bot.setdefault("conquistas_stats", {}).setdefault(str(user_id), {})
+    if str(categoria).lower() == "compras" and registro["direcao"] == "saida":
+        stats["compras_total"] = int(stats.get("compras_total", 0) or 0) + 1
+    if str(categoria).lower() == "pagamentos" and registro["direcao"] == "saida":
+        stats["aura_enviada_total"] = int(stats.get("aura_enviada_total", 0) or 0) + int(valor)
+
+    # Limite defensivo para impedir crescimento ilimitado do JSON.
+    if len(historico) > 5000:
+        del historico[:-5000]
+    try:
+        bot.dispatch("conquista_verificar", int(user_id))
+    except Exception:
+        pass
 if not dados_bot.get("economy_global") and dados_bot.get("economy"):
     for _guild_id, _users in dados_bot.get("economy", {}).items():
         if not isinstance(_users, dict):
@@ -623,15 +802,17 @@ def get_level_user(guild_id: int, user_id: int) -> dict:
         .setdefault(str(user_id), {"xp": 0, "level": 1})
     )
 LAYOUT_PADRAO_CHAVE = "padrao"
+# Novo layout padrão inspirado na referência visual enviada.
+# As coordenadas são para o cartão HD de 1840x640.
 LAYOUT_PADRAO = {
-    "avatar": {"x": 64, "y": 96, "diametro": 336},
-    "nome": {"x": 456, "y": 76},
-    "titulo": {"x": 456, "y": 154},
-    "bio": {"x": 456, "y": 212},
-    "xp": {"x": 456, "y": 296, "largura": 980, "altura": 48},
-    "rank": {"x": 1544, "y": 92},
-    "aura": {"x": 1544, "y": 268},
-    "rodape": {"x": 456, "y": 540},
+    "avatar": {"x": 78, "y": 112, "diametro": 336},
+    "nome": {"x": 472, "y": 104},
+    "titulo": {"x": 472, "y": 190},
+    "bio": {"x": 472, "y": 246},
+    "xp": {"x": 472, "y": 312, "largura": 960, "altura": 48},
+    "rank": {"x": 1540, "y": 120},
+    "aura": {"x": 1504, "y": 290},
+    "rodape": {"x": 472, "y": 560},
 }
 def _chave_layout(nome: str) -> str:
     chave = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(nome or "").strip().lower()).strip("_")
@@ -658,30 +839,167 @@ def _resolver_caminho_layout_png(chave: Optional[str]) -> Optional[str]:
     return None
 def _metadados_layouts_json() -> dict[str, dict]:
     return dados_bot.setdefault("layouts_catalogo", {})
-def salvar_layout_modelo(
-    nome: str,
-    descricao: str,
-    posicoes: dict,
-    raridade: str = "raro",
-) -> str:
+
+
+class _CanvasLayoutSeguro:
+    """API limitada para layouts: não expõe filesystem, módulos ou objetos internos."""
+    def __init__(self, draw, membro, perfil, posicao, nivel, xp_atual, xp_meta, aura, avatar_bytes, cor):
+        self._draw = draw
+        self._membro = membro
+        self._avatar_bytes = avatar_bytes
+        self._cor = tuple(cor)
+        # Cor do tema equipado, disponível para os códigos-fonte dos layouts.
+        self.cor = tuple(cor)
+        self.cor_hex = "#{:02X}{:02X}{:02X}".format(*self._cor)
+        self.nome = str(getattr(membro, "display_name", getattr(membro, "name", "Usuário")))[:36]
+        self.titulo = str(perfil.get("titulo", "Explorador do Servidor"))[:48]
+        self.bio = str(perfil.get("bio", ""))[:100]
+        self._xp_atual = max(0, int(xp_atual))
+        self._xp_meta = max(1, int(xp_meta))
+        self.xp = f"Nível {nivel} | XP {self._xp_atual}/{self._xp_meta}"
+        self.rank = f"RANK #{posicao}"
+        self.aura = f"{int(aura):,} AC".replace(",", ".")
+        self.rodape = "Sousa Bot • Perfil"
+
+    @staticmethod
+    def _xy(box):
+        if not isinstance(box, (tuple, list)) or len(box) != 4:
+            raise ValueError("A caixa deve ter 4 números: (x1, y1, x2, y2).")
+        vals = tuple(max(-100, min(1940, int(v))) for v in box)
+        return vals
+
+    def rectangle(self, box, fill="#00000000", outline=None, width=1):
+        self._draw.rectangle(self._xy(box), fill=fill, outline=outline, width=max(1, min(30, int(width))))
+
+    def rounded_rectangle(self, box, radius=20, fill="#00000000", outline=None, width=1):
+        self._draw.rounded_rectangle(self._xy(box), radius=max(0, min(300, int(radius))), fill=fill, outline=outline, width=max(1, min(30, int(width))))
+
+    def ellipse(self, box, fill="#00000000", outline=None, width=1):
+        self._draw.ellipse(self._xy(box), fill=fill, outline=outline, width=max(1, min(30, int(width))))
+
+    def xp_barra(self, box, radius=14, fill="#D9AD52", outline="#D9AD52", width=2):
+        """Desenha o preenchimento proporcional ao XP atual e contorna a barra."""
+        x1, y1, x2, y2 = self._xy(box)
+        largura = max(0, x2 - x1)
+        altura = max(0, y2 - y1)
+        if largura <= 0 or altura <= 0:
+            return
+        progresso = max(0.0, min(1.0, self._xp_atual / self._xp_meta))
+        if progresso > 0:
+            fim = x1 + max(1, int(largura * progresso))
+            self._draw.rounded_rectangle(
+                (x1, y1, min(x2, fim), y2),
+                radius=max(0, min(300, int(radius))),
+                fill=fill,
+            )
+        if outline:
+            self._draw.rounded_rectangle(
+                (x1, y1, x2, y2),
+                radius=max(0, min(300, int(radius))),
+                outline=outline,
+                width=max(1, min(30, int(width))),
+            )
+
+    def line(self, points, fill="#FFFFFF", width=3):
+        if not isinstance(points, (tuple, list)) or len(points) < 2 or len(points) > 100:
+            raise ValueError("Informe uma lista de pelo menos 2 pontos.")
+        pts = [(max(-100, min(1940, int(x))), max(-100, min(740, int(y)))) for x, y in points]
+        self._draw.line(pts, fill=fill, width=max(1, min(30, int(width))))
+
+    def text(self, xy, texto, size=36, fill="#FFFFFF"):
+        x, y = int(xy[0]), int(xy[1])
+        x, y = max(-100, min(1940, x)), max(-100, min(740, y))
+        fonte = carregar_fonte_regular(max(10, min(120, int(size))))
+        self._draw.text((x, y), str(texto)[:300], font=fonte, fill=fill)
+
+    def avatar(self, xy, diametro=300):
+        if not self._avatar_bytes:
+            return
+        d = max(40, min(500, int(diametro)))
+        try:
+            with Image.open(io.BytesIO(self._avatar_bytes)) as original:
+                foto = original.convert("RGBA").resize((d, d), Image.Resampling.LANCZOS)
+            mascara = Image.new("L", (d, d), 0)
+            ImageDraw.Draw(mascara).ellipse((0, 0, d - 1, d - 1), fill=255)
+            foto.putalpha(mascara)
+            self._draw._image.paste(foto, (int(xy[0]), int(xy[1])), foto)
+        except Exception as exc:
+            raise ValueError(f"Não foi possível desenhar o avatar: {exc}") from exc
+
+
+def validar_codigo_layout(codigo: str) -> str:
+    """Aceita apenas chamadas ctx.<primitiva>(...) e valores literais/contextuais."""
+    codigo = str(codigo or "").strip()
+    if not codigo or len(codigo) > 4000:
+        raise ValueError("O código deve ter entre 1 e 4000 caracteres.")
+    try:
+        arvore = ast.parse(codigo, mode="exec")
+    except SyntaxError as exc:
+        raise ValueError(f"Erro de sintaxe na linha {exc.lineno}: {exc.msg}") from exc
+    permitidos = {"rectangle", "rounded_rectangle", "ellipse", "line", "text", "avatar", "xp_barra"}
+    if not arvore.body or len(arvore.body) > 80:
+        raise ValueError("Use de 1 a 80 chamadas de desenho.")
+    def validar_expr(no):
+        if isinstance(no, ast.Constant):
+            if isinstance(no.value, (str, int, float, bool, type(None))):
+                return
+        elif isinstance(no, (ast.Tuple, ast.List)):
+            for el in no.elts: validar_expr(el)
+            return
+        elif isinstance(no, ast.Attribute) and isinstance(no.value, ast.Name) and no.value.id == "ctx":
+            if no.attr not in {"nome", "titulo", "bio", "xp", "rank", "aura", "rodape", "cor", "cor_hex"}:
+                raise ValueError("Acesso contextual não permitido.")
+            return
+        raise ValueError("Use apenas textos, números, listas/tuplas e campos ctx.nome, ctx.titulo, ctx.bio, ctx.xp, ctx.rank, ctx.aura, ctx.rodape, ctx.cor ou ctx.cor_hex.")
+    for stmt in arvore.body:
+        if not isinstance(stmt, ast.Expr) or not isinstance(stmt.value, ast.Call):
+            raise ValueError("O código aceita somente chamadas diretas de desenho, sem imports, variáveis, loops ou funções.")
+        call = stmt.value
+        if not isinstance(call.func, ast.Attribute) or not isinstance(call.func.value, ast.Name) or call.func.value.id != "ctx" or call.func.attr not in permitidos:
+            raise ValueError("Use somente ctx.rectangle, ctx.rounded_rectangle, ctx.ellipse, ctx.line, ctx.text, ctx.avatar e ctx.xp_barra.")
+        for arg in call.args: validar_expr(arg)
+        for kw in call.keywords:
+            if kw.arg is None: raise ValueError("Argumentos expandidos não são permitidos.")
+            validar_expr(kw.value)
+    return codigo
+
+
+def executar_codigo_layout(codigo, draw, **dados):
+    codigo = validar_codigo_layout(codigo)
+    arvore = ast.parse(codigo, mode="exec")
+    ctx = _CanvasLayoutSeguro(draw, **dados)
+    def valor(no):
+        if isinstance(no, ast.Constant): return no.value
+        if isinstance(no, ast.Tuple): return tuple(valor(x) for x in no.elts)
+        if isinstance(no, ast.List): return [valor(x) for x in no.elts]
+        if isinstance(no, ast.Attribute): return getattr(ctx, no.attr)
+        raise ValueError("Expressão não permitida.")
+    for stmt in arvore.body:
+        call = stmt.value
+        metodo = getattr(ctx, call.func.attr)
+        args = [valor(x) for x in call.args]
+        kwargs = {kw.arg: valor(kw.value) for kw in call.keywords}
+        metodo(*args, **kwargs)
+    return ctx
+
+
+def salvar_layout_modelo(nome: str, descricao: str, codigo_fonte: str, raridade: str = "raro") -> str:
     chave = _chave_layout(nome)
     if not chave or chave == LAYOUT_PADRAO_CHAVE:
         raise ValueError("Escolha um nome válido diferente de 'padrao'.")
+    codigo = validar_codigo_layout(codigo_fonte)
     os.makedirs(PASTA_MODELOS, exist_ok=True)
-    caminho = os.path.join(PASTA_MODELOS, f"{chave}.json")
+    caminho = os.path.join(PASTA_MODELOS, f"{chave}.py")
     dados = {
         "nome": str(nome).strip()[:60] or chave,
-        "descricao": str(descricao or "Modelo de organização do perfil").strip()[:180],
+        "descricao": str(descricao or "Layout personalizado em Python").strip()[:180],
         "raridade": normalizar_raridade(raridade, "raro"),
-        "posicoes": posicoes,
+        "codigo_fonte": codigo,
     }
-    salvar_json(caminho, dados)
+    with open(caminho, "w", encoding="utf-8") as arquivo:
+        arquivo.write(codigo)
     meta = _metadados_layouts_json()
-    meta[chave] = {
-        "nome": dados["nome"],
-        "descricao": dados["descricao"],
-        "raridade": dados["raridade"],
-    }
+    meta[chave] = {"nome": dados["nome"], "descricao": dados["descricao"], "raridade": dados["raridade"]}
     salvar_json(ARQUIVO_DADOS, dados_bot)
     return chave
 def listar_layouts() -> dict[str, dict]:
@@ -695,7 +1013,7 @@ def listar_layouts() -> dict[str, dict]:
     for arq in arquivos:
         raiz, ext = os.path.splitext(arq)
         ext_low = ext.lower()
-        if ext_low not in (".json", ".png"):
+        if ext_low not in (".json", ".png", ".py"):
             continue
         caminho = os.path.join(PASTA_MODELOS, arq)
         if not os.path.isfile(caminho):
@@ -704,7 +1022,23 @@ def listar_layouts() -> dict[str, dict]:
         if not chave or chave == LAYOUT_PADRAO_CHAVE:
             continue
         info_salva = meta.get(chave, {}) if isinstance(meta.get(chave), dict) else {}
-        if ext_low == ".json":
+        if ext_low == ".py":
+            try:
+                with open(caminho, "r", encoding="utf-8") as arquivo:
+                    codigo_fonte = validar_codigo_layout(arquivo.read())
+            except Exception:
+                continue
+            resultado[chave] = {
+                "id": chave,
+                "nome": str(info_salva.get("nome") or raiz).strip()[:60],
+                "descricao": str(info_salva.get("descricao") or "Layout personalizado em Python").strip()[:180],
+                "raridade": normalizar_raridade(info_salva.get("raridade", "raro"), "raro"),
+                "evento_id": str(info_salva.get("evento_id", "")),
+                "codigo_fonte": codigo_fonte,
+                "posicoes": dict(LAYOUT_PADRAO),
+                "arquivo": caminho,
+            }
+        elif ext_low == ".json":
             dados_arq = carregar_json(caminho, {})
             if not isinstance(dados_arq, dict):
                 dados_arq = {}
@@ -714,6 +1048,7 @@ def listar_layouts() -> dict[str, dict]:
                 "nome": str(dados_arq.get("nome") or info_salva.get("nome") or raiz).strip()[:60],
                 "descricao": str(dados_arq.get("descricao") or info_salva.get("descricao") or "Modelo de organização do perfil").strip()[:180],
                 "raridade": normalizar_raridade(dados_arq.get("raridade") or info_salva.get("raridade", "raro"), "raro"),
+                "evento_id": str(dados_arq.get("evento_id") or info_salva.get("evento_id", "")),
                 "posicoes": posicoes,
                 "arquivo": caminho,
             }
@@ -723,6 +1058,7 @@ def listar_layouts() -> dict[str, dict]:
                 "nome": str(info_salva.get("nome") or raiz).strip()[:60],
                 "descricao": str(info_salva.get("descricao") or "Layout em imagem PNG").strip()[:180],
                 "raridade": normalizar_raridade(info_salva.get("raridade", "raro"), "raro"),
+                "evento_id": str(info_salva.get("evento_id", "")),
                 "posicoes": dict(LAYOUT_PADRAO),
                 "arquivo": caminho,
             }
@@ -858,12 +1194,122 @@ def definir_preco_loja(tipo: str, item_id: str, preco: int) -> str:
         shop.setdefault("backgrounds", {})[chave] = max(0, int(preco))
     salvar_json(ARQUIVO_DADOS, dados_bot)
     return chave
-def listar_itens_loja(categoria: str = "todos") -> list[dict]:
+
+# ---------------------------------------------------------------------------
+# Eventos associados a cosméticos e rotação de lojas (6 horas)
+# ---------------------------------------------------------------------------
+LOJA_INTERVALO_SEGUNDOS = 6 * 60 * 60
+LOJA_CHANCES_RARIDADE = {
+    "comum": 50, "incomum": 25, "raro": 15,
+    "epico": 7, "lendario": 2, "mistico": 1,
+}
+LOJA_QUANTIDADE_ITENS = 8
+
+def obter_eventos_registrados() -> dict:
+    """Une eventos globais programados e categorias/eventos cadastrados pelo dono."""
+    eventos = {}
+    for arquivo, chave_raiz in (("eventos_data.json", "eventos"),
+                                ("conquistas_data.json", "eventos")):
+        try:
+            with open(arquivo, "r", encoding="utf-8") as f:
+                dados = json.load(f)
+            bloco = dados.get(chave_raiz, {})
+            if isinstance(bloco, dict):
+                for chave, info in bloco.items():
+                    if isinstance(info, dict):
+                        chave_norm = str(chave).lower()
+                        # Metadados do calendário (datas/estado) prevalecem;
+                        # categorias do catálogo apenas complementam o registro.
+                        eventos[chave_norm] = {**info, **eventos.get(chave_norm, {})}
+        except (OSError, json.JSONDecodeError, AttributeError):
+            continue
+    return eventos
+
+def evento_esta_ativo(evento_id: str, agora=None) -> bool:
+    if not evento_id:
+        return False
+    ev = obter_eventos_registrados().get(str(evento_id).lower())
+    if not ev:
+        return False
+    estado = str(ev.get("estado", "")).lower()
+    if estado in ("inativo", "desativado", "cancelado"):
+        return False
+    # Eventos com datas MM-DD são recorrentes; as datas prevalecem sobre
+    # o estado persistido de uma edição anterior do calendário.
+    inicio, fim = str(ev.get("inicio", "")), str(ev.get("fim", ""))
+    if re.fullmatch(r"\d{2}-\d{2}", inicio) and re.fullmatch(r"\d{2}-\d{2}", fim):
+        hoje = (agora or datetime.datetime.now(ZoneInfo("America/Sao_Paulo"))).strftime("%m-%d")
+        return (inicio <= hoje <= fim) if inicio <= fim else (hoje >= inicio or hoje <= fim)
+    # Categorias manuais sem datas são consideradas ativas até serem encerradas.
+    return estado not in ("programado", "agendado", "encerrado", "finalizado")
+
+def tempo_ate_reset_loja() -> str:
+    agora = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    restante = LOJA_INTERVALO_SEGUNDOS - (agora % LOJA_INTERVALO_SEGUNDOS)
+    horas, resto = divmod(restante, 3600)
+    minutos = resto // 60
+    return f"{horas:02d}h{minutos:02d}min"
+
+def _evento_item(item: dict) -> str:
+    eid = str(item.get("evento_id") or "").strip().lower()
+    if not eid and item.get("tipo") == "background":
+        eid = str(dados_bot.get("backgrounds_eventos", {}).get(item.get("id", ""), "")).strip().lower()
+    return eid
+
+def _obter_rotacao_loja(categoria: str, itens: list[dict]) -> list[dict]:
+    """Gera uma rotação persistente por categoria, trocada em blocos de seis horas."""
+    agora = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    ciclo = agora // LOJA_INTERVALO_SEGUNDOS
+    rotacoes = dados_bot.setdefault("shop_rotation", {})
+    chave_rot = "eventos" if categoria == "eventos" else "normal"
+    salvo = rotacoes.get(chave_rot, {})
+    if salvo.get("ciclo") == ciclo:
+        ids = set(str(x) for x in salvo.get("itens", []))
+        atuais = [x for x in itens if f"{x['tipo']}:{x['id']}" in ids]
+        if atuais:
+            return atuais
+    if not itens:
+        rotacoes[chave_rot] = {"ciclo": ciclo, "itens": []}
+        salvar_json(ARQUIVO_DADOS, dados_bot)
+        return []
+    candidatos = list(itens)
+    escolhidos = []
+    # Primeiro sorteia a raridade pela porcentagem definida; depois escolhe
+    # um item aleatório daquela raridade. A quantidade de itens cadastrados
+    # em cada raridade não altera a chance-base da raridade aparecer.
+    while candidatos and len(escolhidos) < min(LOJA_QUANTIDADE_ITENS, len(itens)):
+        grupos = {}
+        for item in candidatos:
+            raridade = normalizar_raridade(item.get("raridade"))
+            grupos.setdefault(raridade, []).append(item)
+        raridades_disponiveis = list(grupos)
+        pesos = [
+            (1 if categoria == "eventos" and rar == "especial"
+             else LOJA_CHANCES_RARIDADE.get(rar, 0))
+            for rar in raridades_disponiveis
+        ]
+        if not any(pesos):
+            raridade_escolhida = random.choice(raridades_disponiveis)
+        else:
+            raridade_escolhida = random.choices(raridades_disponiveis, weights=pesos, k=1)[0]
+        escolhido = random.choice(grupos[raridade_escolhida])
+        escolhidos.append(escolhido)
+        candidatos.remove(escolhido)
+    random.shuffle(escolhidos)
+    rotacoes[chave_rot] = {
+        "ciclo": ciclo,
+        "itens": [f"{x['tipo']}:{x['id']}" for x in escolhidos],
+        "atualizado_em": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+    salvar_json(ARQUIVO_DADOS, dados_bot)
+    return escolhidos
+
+def listar_itens_loja(categoria: str = "todos", aplicar_rotacao: bool = True) -> list[dict]:
     """Retorna itens da loja para 'titulos', 'temas', 'backgrounds' ou 'todos'."""
     itens: list[dict] = []
     cat_norm = (categoria or "todos").lower()
 
-    if cat_norm in ("todos", "titulos", "titulo"):
+    if cat_norm in ("todos", "eventos", "evento", "titulos", "titulo"):
         catalogo = dados_bot.get("titulos_catalogo", {})
         if isinstance(catalogo, dict):
             for chave, info in catalogo.items():
@@ -878,6 +1324,7 @@ def listar_itens_loja(categoria: str = "todos") -> list[dict]:
                     {
                         "tipo": "titulo",
                         "id": chave,
+                        "evento_id": str(info.get("evento_id", "")),
                         "nome": nome_tit,
                         "exibicao": formatar_titulo_com_icone(nome_tit, icone_tit)
                         or nome_tit,
@@ -892,7 +1339,7 @@ def listar_itens_loja(categoria: str = "todos") -> list[dict]:
                     }
                 )
 
-    if cat_norm in ("todos", "temas", "tema"):
+    if cat_norm in ("todos", "eventos", "evento", "temas", "tema"):
         for chave, info in obter_catalogo_temas().items():
             if not isinstance(info, dict):
                 continue
@@ -904,6 +1351,7 @@ def listar_itens_loja(categoria: str = "todos") -> list[dict]:
                 {
                     "tipo": "tema",
                     "id": chave,
+                    "evento_id": str(info.get("evento_id", "")),
                     "nome": nome_tema,
                     "exibicao": f"{nome_tema} ({cor_tema})",
                     "icone": "🎨",
@@ -917,12 +1365,12 @@ def listar_itens_loja(categoria: str = "todos") -> list[dict]:
                 }
             )
 
-    if cat_norm in ("todos", "layouts", "layout"):
+    if cat_norm in ("todos", "eventos", "evento", "layouts", "layout"):
         for chave, info in listar_layouts().items():
             rar_chave = normalizar_raridade(info.get("raridade", "raro"), "raro")
             rar_info = obter_info_raridade(rar_chave)
             itens.append({
-                "tipo": "layout", "id": chave, "nome": info.get("nome", chave),
+                "tipo": "layout", "id": chave, "evento_id": str(info.get("evento_id", "")), "nome": info.get("nome", chave),
                 "exibicao": info.get("nome", chave), "icone": "📐",
                 "raridade": rar_chave, "raridade_nome": rar_info["nome"],
                 "raridade_icone": rar_info["icone"], "compravel": bool(rar_info["compravel"]),
@@ -930,7 +1378,7 @@ def listar_itens_loja(categoria: str = "todos") -> list[dict]:
                 "preco": obter_preco_layout_loja(chave), "caminho_bg": None,
             })
 
-    if cat_norm in ("todos", "backgrounds", "background"):
+    if cat_norm in ("todos", "eventos", "evento", "backgrounds", "background"):
         for caminho in listar_arquivos_background_disponiveis():
             raiz = os.path.splitext(os.path.basename(caminho))[0]
             chave_bg = raiz.lower()
@@ -940,6 +1388,7 @@ def listar_itens_loja(categoria: str = "todos") -> list[dict]:
                 {
                     "tipo": "background",
                     "id": chave_bg,
+                    "evento_id": str(dados_bot.get("backgrounds_eventos", {}).get(chave_bg, "")),
                     "nome": raiz,
                     "exibicao": f"{raiz}.png",
                     "icone": "🖼️",
@@ -953,6 +1402,15 @@ def listar_itens_loja(categoria: str = "todos") -> list[dict]:
                 }
             )
 
+    # Separação estrita: cosméticos vinculados a eventos nunca aparecem na loja normal.
+    if cat_norm in ("eventos", "evento"):
+        itens = [x for x in itens if _evento_item(x) and evento_esta_ativo(_evento_item(x))]
+        if aplicar_rotacao:
+            itens = _obter_rotacao_loja("eventos", itens)
+    else:
+        itens = [x for x in itens if not _evento_item(x)]
+        if aplicar_rotacao:
+            itens = _obter_rotacao_loja("normal", itens)
     return itens
 def limpar_emojis_para_canvas(texto: str) -> str:
     """Remove emojis e caracteres não-ASCII/especiais que causam caixas [X] em fontes padrão."""
@@ -979,6 +1437,8 @@ def limpar_emojis_para_canvas(texto: str) -> str:
     return limpo
 async def enviar_modlog(guild: discord.Guild, embed: discord.Embed) -> None:
     cfg = get_server_cfg(guild.id)
+    if not cfg.get("modlog_enabled", True):
+        return
     canal_id = cfg.get("modlog_id")
     if canal_id:
         canal = guild.get_channel(canal_id)
@@ -1138,34 +1598,20 @@ def _camada_estrutura_perfil(
     cor: tuple[int, int, int],
     tem_bg: bool,
 ) -> Image.Image:
-    """Camada de estrutura e painéis translúcidos sobre a base."""
+    """Estrutura discreta: mantém o background em destaque como no novo padrão."""
     camada = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(camada)
 
-    if tem_bg:
-        caixa_cor = (15, 18, 28, 125)
-        painel_cor = (12, 15, 24, 155)
-    else:
-        caixa_cor = (22, 24, 34, 215)
-        painel_cor = (16, 18, 26, 230)
+    # Leve véu para melhorar a leitura sem esconder a arte de fundo.
+    alpha = 18 if tem_bg else 225
+    draw.rectangle([(0, 0), (w, h)], fill=(5, 7, 13, alpha))
 
-    tx = 456
-    painel_x = 1500
-
-    draw.rounded_rectangle(
-        [(tx - 20, 56), (painel_x - 28, 268)],
-        radius=20,
-        fill=caixa_cor,
-    )
-    draw.rounded_rectangle(
-        [(tx - 20, 524), (painel_x - 28, 592)],
-        radius=16,
-        fill=caixa_cor,
-    )
-    draw.rectangle([(0, 0), (w, 18)], fill=(*cor, 255))
-    draw.rectangle([(painel_x, 0), (w, h)], fill=painel_cor)
-    draw.rectangle([(painel_x, 0), (painel_x + 10, h)], fill=(*cor, 255))
+    # Filete superior e detalhe lateral usam a cor do tema equipado.
+    draw.rectangle([(0, 0), (w, 8)], fill=(*cor, 235))
+    draw.rectangle([(0, h - 8), (w, h)], fill=(0, 0, 0, 105))
     return camada
+
+
 def _camada_textos_perfil(
     w: int,
     h: int,
@@ -1180,78 +1626,102 @@ def _camada_textos_perfil(
     bg_status: str,
     layout: Optional[dict] = None,
 ) -> Image.Image:
-    """Camada de textos, barra de progresso de XP e estatísticas."""
+    """Textos e indicadores do novo cartão de perfil."""
     camada = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     draw = ImageDraw.Draw(camada)
 
-    f_nome = carregar_fonte(66)
-    f_titulo = carregar_fonte(36)
-    f_bio = carregar_fonte_regular(32)
-    f_xp = carregar_fonte_regular(32)
-    f_label = carregar_fonte(28)
-    f_valor_grande = carregar_fonte(64)
-    f_aura = carregar_fonte(42)
-    f_rodape = carregar_fonte_regular(28)
     pos = (layout or LAYOUT_PADRAO).get("posicoes", layout or LAYOUT_PADRAO)
+
     def xy(chave, padrao):
         item = pos.get(chave, {}) if isinstance(pos, dict) else {}
         return int(item.get("x", padrao[0])), int(item.get("y", padrao[1]))
 
-    tx, nome_y = xy("nome", (456, 76))
+    tx, nome_y = xy("nome", (472, 104))
+    largura_nome = max(200, 1020 if tx < 1400 else w - tx - 40)
     nome_limpo = limpar_emojis_para_canvas(membro.display_name) or membro.name
-    draw.text((tx, nome_y), nome_limpo[:24], font=f_nome, fill=(255, 255, 255, 255))
+    f_nome, nome_exib = ajustar_fonte_para_largura(
+        draw, nome_limpo[:36], 66, largura_nome, negrito=True
+    )
+    draw.text((tx, nome_y), nome_exib, font=f_nome, fill=(255, 255, 255, 255),
+              stroke_width=1, stroke_fill=(0, 0, 0, 150))
 
     titulo_limpo = (
         limpar_emojis_para_canvas(perfil.get("titulo", "Explorador do Servidor"))
         or "Explorador do Servidor"
     )
-    titulo_x, titulo_y = xy("titulo", (tx, 154))
-    draw.text((titulo_x, titulo_y), f"* {titulo_limpo[:38]}", font=f_titulo, fill=(*cor, 255))
+    titulo_x, titulo_y = xy("titulo", (tx, 190))
+    f_titulo, titulo_exib = ajustar_fonte_para_largura(
+        draw, f"* {titulo_limpo[:48]}", 36, max(250, largura_nome), negrito=True
+    )
+    draw.text((titulo_x, titulo_y), titulo_exib, font=f_titulo,
+              fill=(*cor, 255), stroke_width=1, stroke_fill=(0, 0, 0, 130))
 
     bio_limpa = limpar_emojis_para_canvas(perfil.get("bio", ""))
-    bio_x, bio_y = xy("bio", (tx, 212))
-    draw.text((bio_x, bio_y), bio_limpa[:64], font=f_bio, fill=(214, 222, 235, 255))
+    bio_x, bio_y = xy("bio", (tx, 246))
+    f_bio, bio_exib = ajustar_fonte_para_largura(
+        draw, bio_limpa[:80], 32, max(250, largura_nome), negrito=False
+    )
+    draw.text((bio_x, bio_y), bio_exib, font=f_bio,
+              fill=(238, 240, 246, 255), stroke_width=1,
+              stroke_fill=(0, 0, 0, 155))
 
     xp_pos = pos.get("xp", {}) if isinstance(pos, dict) else {}
-    bx, by = xy("xp", (tx, 296))
-    bw, bh = int(xp_pos.get("largura", 980)), int(xp_pos.get("altura", 48))
+    bx, by = xy("xp", (472, 312))
+    bw = max(120, int(xp_pos.get("largura", 960)))
+    bh = max(16, int(xp_pos.get("altura", 48)))
     draw.rounded_rectangle(
-        [(bx, by), (bx + bw, by + bh)], radius=24, fill=(32, 40, 58, 195)
+        [(bx, by), (bx + bw, by + bh)], radius=bh // 2,
+        fill=(25, 34, 52, 235), outline=(0, 0, 0, 100), width=2
     )
     progresso = max(0.0, min(1.0, xp_atual / max(1, xp_meta)))
     if progresso > 0:
-        larg_barra = max(48, int(bw * progresso))
+        larg_barra = max(bh, int(bw * progresso))
         draw.rounded_rectangle(
-            [(bx, by), (bx + larg_barra, by + bh)],
-            radius=24,
-            fill=(*cor, 250),
+            [(bx, by), (bx + min(bw, larg_barra), by + bh)],
+            radius=bh // 2, fill=(*cor, 250)
         )
 
+    f_xp = carregar_fonte_regular(30)
     draw.text(
-        (bx, by + 62),
-        f"Nivel {nivel}   |   XP: {xp_atual}/{xp_meta} ({int(progresso * 100)}%)",
-        font=f_xp,
-        fill=(232, 238, 248, 255),
+        (bx, by + bh + 12),
+        f"Nível {nivel}  |  XP: {xp_atual}/{xp_meta} ({int(progresso * 100)}%)",
+        font=f_xp, fill=(245, 245, 248, 255),
+        stroke_width=1, stroke_fill=(0, 0, 0, 170)
     )
 
-    rx, rank_y = xy("rank", (1544, 92))
-    draw.text((rx, rank_y), "RANK", font=f_label, fill=(148, 163, 184, 255))
-    draw.text((rx, rank_y + 40), f"#{posicao}", font=f_valor_grande, fill=(255, 255, 255, 255))
+    rx, rank_y = xy("rank", (1540, 120))
+    f_rank = carregar_fonte(48)
+    draw.text((rx, rank_y), f"RANK #{posicao}", font=f_rank,
+              fill=(255, 255, 255, 255), stroke_width=2,
+              stroke_fill=(0, 0, 0, 175))
 
-    aura_x, aura_y = xy("aura", (1544, 268))
-    draw.text((aura_x, aura_y), "AURA COIN", font=f_label, fill=(148, 163, 184, 255))
+    aura_x, aura_y = xy("aura", (1504, 290))
+    f_label = carregar_fonte(36)
+    f_aura = carregar_fonte(50)
+    draw.text((aura_x, aura_y), "AURA COIN", font=f_label,
+              fill=(245, 245, 245, 255), stroke_width=1,
+              stroke_fill=(0, 0, 0, 170))
     aura_fmt = f"{aura_coins:,}".replace(",", ".")
-    draw.text((aura_x, aura_y + 44), f"{aura_fmt} AC", font=f_aura, fill=(250, 204, 21, 255))
+    f_aura, aura_exib = ajustar_fonte_para_largura(
+        draw, f"{aura_fmt} AC", 50, max(180, w - aura_x - 24), negrito=True
+    )
+    draw.text((aura_x, aura_y + 54), aura_exib, font=f_aura,
+              fill=(250, 204, 21, 255), stroke_width=1,
+              stroke_fill=(0, 0, 0, 170))
 
     tema_info = obter_tema_info(perfil.get("tema", "aurora"))
-    rodape_x, rodape_y = xy("rodape", (tx, 540))
-    draw.text(
-        (rodape_x, rodape_y),
-        f"{bg_status}   |   Tema: {tema_info.get('nome', 'Aurora')}",
-        font=f_rodape,
-        fill=(148, 163, 184, 255),
+    layout_nome = (layout or {}).get("nome", "Padrão")
+    rodape_x, rodape_y = xy("rodape", (tx, 560))
+    rodape = f"Tema: {tema_info.get('nome', 'Aurora')}  |  Layout: {layout_nome}"
+    f_rodape, rodape_exib = ajustar_fonte_para_largura(
+        draw, rodape, 28, max(250, w - rodape_x - 35), negrito=False
     )
+    draw.text((rodape_x, rodape_y), rodape_exib, font=f_rodape,
+              fill=(238, 240, 246, 255), stroke_width=1,
+              stroke_fill=(0, 0, 0, 175))
     return camada
+
+
 def gerar_imagem_perfil_hd(
     membro: discord.Member,
     posicao: int,
@@ -1282,8 +1752,27 @@ def gerar_imagem_perfil_hd(
     else:
         bg_status = f"Preto ({tema_info.get('nome', 'Aurora')})"
 
-    cam_estrutura = _camada_estrutura_perfil(w, h, cor, tem_bg)
     layout_user = obter_layout(perfil.get("layout", "padrao"))
+    if layout_user.get("codigo_fonte"):
+        camada_custom = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw_custom = ImageDraw.Draw(camada_custom)
+        try:
+            executar_codigo_layout(
+                layout_user["codigo_fonte"], draw_custom,
+                membro=membro, perfil=perfil, posicao=posicao, nivel=nivel,
+                xp_atual=xp_atual, xp_meta=xp_meta, aura=aura_coins,
+                avatar_bytes=avatar_bytes, cor=cor,
+            )
+        except Exception as erro:
+            print(f"[LAYOUT] Falha ao renderizar {layout_user.get('id')}: {erro!r}")
+            camada_custom = _camada_estrutura_perfil(w, h, cor, tem_bg)
+        final = Image.alpha_composite(base, camada_custom)
+        out = io.BytesIO()
+        final.convert("RGB").save(out, format="PNG", optimize=False)
+        out.seek(0)
+        return out
+
+    cam_estrutura = _camada_estrutura_perfil(w, h, cor, tem_bg)
     pos_layout = layout_user.get("posicoes", layout_user)
     av = pos_layout.get("avatar", {}) if isinstance(pos_layout, dict) else {}
     cam_avatar = _camada_avatar_circular(
@@ -1767,10 +2256,14 @@ class LojaView(discord.ui.View):
         guild_id: int,
         categoria: str = "todos",
         indice: int = 0,
+        membro=None,
+        avatar_bytes: Optional[bytes] = None,
     ):
         super().__init__(timeout=180)
         self.autor_id = autor_id
         self.guild_id = guild_id
+        self.membro = membro
+        self.avatar_bytes = avatar_bytes
         self.categoria = categoria
         self.itens = listar_itens_loja(categoria)
         self.indice = max(0, min(indice, max(0, len(self.itens) - 1)))
@@ -1881,7 +2374,12 @@ class LojaView(discord.ui.View):
                 return
             self.itens = listar_itens_loja(self.categoria)
             if not self.itens:
+                await interaction.response.send_message(
+                    "A rotação da loja mudou e não há itens disponíveis nesta categoria.",
+                    ephemeral=True,
+                )
                 return
+            self.indice = min(self.indice, len(self.itens) - 1)
             item = self.itens[self.indice]
             if self._ja_possui_item(item):
                 await interaction.response.send_message(
@@ -1899,16 +2397,36 @@ class LojaView(discord.ui.View):
             econ = get_econ_user(self.guild_id, self.autor_id)
             saldo = int(econ.get("aura", 0))
             preco = int(item["preco"])
-            if saldo < preco:
+            subtotal, desconto_aplicado, nome_cupom = aplicar_cupom_pendente(self.autor_id, preco)
+            cfg_taxa = obter_config_taxa(self.guild_id)
+            percentual_taxa = float(cfg_taxa.get("percentual", 0) or 0) if cfg_taxa.get("ativo") else 0.0
+            valor_taxa = int(round(subtotal * percentual_taxa / 100)) if percentual_taxa > 0 else 0
+            total_compra = subtotal + valor_taxa
+            if saldo < total_compra:
                 await interaction.response.send_message(
-                    f"❌ Saldo insuficiente! Você tem **{saldo:,} Aura Coin** e precisa de **{preco:,} Aura Coin**.".replace(
-                        ",", "."
-                    ),
+                    f"❌ Saldo insuficiente! Você tem **{saldo:,} Aura Coin** e precisa de **{total_compra:,} Aura Coin** (produto: {preco:,}; desconto: {desconto_aplicado:,}; taxa: {valor_taxa:,}).".replace(",", "."),
                     ephemeral=True,
                 )
                 return
 
-            econ["aura"] = saldo - preco
+            econ["aura"] = saldo - total_compra
+            if nome_cupom:
+                consumir_cupom_pendente(self.autor_id)
+                cupom_registro = dados_bot.setdefault("cupons_loja", {}).get(str(nome_cupom).upper())
+                if isinstance(cupom_registro, dict):
+                    usados_cupom = cupom_registro.setdefault("utilizados", [])
+                    if str(self.autor_id) not in [str(x) for x in usados_cupom]:
+                        usados_cupom.append(str(self.autor_id))
+            if valor_taxa > 0:
+                reserva = obter_reserva_guild(self.guild_id)
+                reserva["saldo"] = int(reserva.get("saldo", 0)) + valor_taxa
+                reserva["total_arrecadado"] = int(reserva.get("total_arrecadado", 0)) + valor_taxa
+                reserva["compras"] = int(reserva.get("compras", 0)) + 1
+            registrar_transacao(
+                self.autor_id, "compras", total_compra, "saida",
+                f"Comprou {item.get('exibicao', item.get('nome', 'item'))}; preço {preco}, desconto {desconto_aplicado}, taxa {valor_taxa}",
+                self.guild_id,
+            )
             inv = get_inv_user(self.autor_id)
             if item["tipo"] == "titulo":
                 if item["id"] not in [str(x).lower() for x in inv["titulos"]]:
@@ -1929,12 +2447,13 @@ class LojaView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=embed, attachments=[arq] if arq else [], view=self
             )
-            await interaction.followup.send(
-                f"✅ Você comprou **{item['exibicao']}** por **{preco:,} Aura Coin**! Clique em **Equipar** para usar no perfil.".replace(
-                    ",", "."
-                ),
-                ephemeral=True,
-            )
+            mensagem_compra = (
+                f"✅ Você comprou **{item['exibicao']}** por **{total_compra:,} Aura Coin**! "
+                + (f"\n🎟️ Cupom **{nome_cupom}**: -{desconto_aplicado:,} AC." if nome_cupom else "")
+                + (f"\n🏦 Taxa do servidor: +{valor_taxa:,} AC ({percentual_taxa:g}%)." if valor_taxa else "")
+                + "\nClique em **Equipar** para usar no perfil."
+            ).replace(",", ".")
+            await interaction.followup.send(mensagem_compra, ephemeral=True)
 
         async def _equipar_cb(interaction: discord.Interaction):
             if interaction.user.id != self.autor_id:
@@ -2031,27 +2550,74 @@ class LojaView(discord.ui.View):
         else:
             tipo_label = "🖼️ Background (PNG)"
 
+        titulo_loja = "🎟️ Loja de Eventos" if self.categoria == "eventos" else "🛍️ Loja de Personalização"
+        cfg_taxa_preview = obter_config_taxa(self.guild_id)
+        percentual_preview = float(cfg_taxa_preview.get("percentual", 0) or 0) if cfg_taxa_preview.get("ativo") else 0.0
+        preco_base_preview, desconto_preview, nome_cupom_preview = aplicar_cupom_pendente(self.autor_id, int(item.get("preco", 0)))
+        valor_taxa_preview = int(round(preco_base_preview * percentual_preview / 100)) if percentual_preview > 0 else 0
+        linha_taxa_preview = (
+            f"\n\n⚠️ Existe uma taxa de **{percentual_preview:g}%** neste servidor. "
+            f"O valor será de **{preco_base_preview + valor_taxa_preview:,} Aura Coins** "
+            f"(+{valor_taxa_preview:,} Aura Coins).".replace(",", ".")
+            if valor_taxa_preview > 0 else ""
+        )
+        linha_cupom_preview = (
+            f"\n🎟️ Cupom **{nome_cupom_preview}** aplicado automaticamente: -{desconto_preview:,} AC.".replace(",", ".")
+            if nome_cupom_preview else ""
+        )
+        evento_id = _evento_item(item)
+        evento_info = obter_eventos_registrados().get(evento_id, {}) if evento_id else {}
+        linha_evento = f"**Evento:** {evento_info.get('nome', evento_id)}\n" if self.categoria == "eventos" and evento_id else ""
         emb = discord.Embed(
-            title="🛍️ Loja de Personalização",
+            title=titulo_loja,
             description=(
                 f"✨ **Seu saldo:** {saldo_fmt} Aura Coin\n\n"
+                f"{linha_evento}"
                 f"**Tipo:** {tipo_label}\n"
                 f"**Raridade:** {rar_info['icone']} **{rar_info['nome']}** (`{rar_info['cor_hex']}`)\n"
                 f"**Item:** {item['exibicao']}\n"
-                f"**Preço:** {preco_linha}\n"
+                f"**Preço:** {preco_linha}"
+                f"{linha_cupom_preview}"
+                f"{linha_taxa_preview}\n"
                 f"**Descrição:** {item['descricao']}\n"
                 f"**Estado:** {estado}"
             ),
             color=discord.Color.from_rgb(*rar_info["cor_rgb"]),
         )
 
-        emb.set_footer(text=f"Item {self.indice + 1} de {len(self.itens)}")
+        emb.set_footer(
+            text=f"Item {self.indice + 1} de {len(self.itens)} • Reset em {tempo_ate_reset_loja()}"
+        )
 
         arquivo: Optional[discord.File] = None
         if item["tipo"] == "background" and item.get("caminho_bg"):
             nome_anexo = f"loja_bg_{self.indice + 1}.png"
             arquivo = discord.File(item["caminho_bg"], filename=nome_anexo)
             emb.set_image(url=f"attachment://{nome_anexo}")
+        elif item["tipo"] == "layout" and self.membro is not None:
+            try:
+                nivel_data = get_level_user(self.guild_id, self.autor_id)
+                econ_data = get_econ_user(self.guild_id, self.autor_id)
+                ranking = sorted(
+                    dados_bot.get("levels", {}).get(str(self.guild_id), {}).items(),
+                    key=lambda entry: (entry[1].get("level", 1), entry[1].get("xp", 0)),
+                    reverse=True,
+                )
+                rank = next((i + 1 for i, (uid, _) in enumerate(ranking) if uid == str(self.autor_id)), 1)
+                perfil_preview = dict(get_profile_user(self.autor_id))
+                perfil_preview["layout"] = item["id"]
+                imagem = gerar_imagem_perfil_hd(
+                    self.membro, rank, int(nivel_data.get("level", 1)),
+                    int(nivel_data.get("xp", 0)),
+                    xp_para_proximo_nivel(int(nivel_data.get("level", 1))),
+                    int(econ_data.get("aura", 0)), perfil_preview, self.avatar_bytes,
+                )
+                nome_anexo = f"loja_layout_{self.indice + 1}.png"
+                arquivo = discord.File(imagem, filename=nome_anexo)
+                emb.set_image(url=f"attachment://{nome_anexo}")
+                emb.add_field(name="Prévia", value="Assim ficará no seu perfil.", inline=False)
+            except Exception as erro:
+                print(f"[LOJA] Não foi possível gerar a prévia do layout: {erro!r}")
 
         return emb, arquivo
 class VisualizadorBackgroundView(discord.ui.View):
@@ -2186,7 +2752,35 @@ class VisualizadorBackgroundView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
         await self._navegar(interaction, +1)
+
+class EventoAssociarView(discord.ui.View):
+    """Dropdown de eventos registrados para associar um cosmético."""
+    def __init__(self, autor_id: int, criar_modal):
+        super().__init__(timeout=120)
+        self.autor_id = autor_id
+        self.criar_modal = criar_modal
+        eventos = obter_eventos_registrados()
+        opcoes = [discord.SelectOption(label="Sem evento (loja normal)", value="sem_evento")]
+        for chave, info in list(eventos.items())[:24]:
+            opcoes.append(discord.SelectOption(
+                label=str(info.get("nome", chave))[:100],
+                value=chave[:100],
+                description=f"Evento registrado • {chave}"[:100],
+            ))
+        select = discord.ui.Select(placeholder="Escolha o evento associado", options=opcoes[:25])
+        async def callback(interaction: discord.Interaction):
+            if interaction.user.id != self.autor_id:
+                await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True)
+                return
+            await interaction.response.send_modal(self.criar_modal("" if select.values[0] == "sem_evento" else select.values[0]))
+        select.callback = callback
+        self.add_item(select)
+
 class ModalCriarTema(discord.ui.Modal, title="Criar Novo Tema"):
+    def __init__(self, evento_id: str = ""):
+        super().__init__()
+        self.evento_id = evento_id
+
     nome_input = discord.ui.TextInput(
         label="Nome do tema",
         placeholder="Ex: Cyberpunk, Galáxia, Neon",
@@ -2206,15 +2800,15 @@ class ModalCriarTema(discord.ui.Modal, title="Criar Novo Tema"):
         required=False,
     )
     raridade_input = discord.ui.TextInput(
-        label="Raridade (comum..secreto)",
-        placeholder="comum, raro, epico, lendario, mistico, secreto",
+        label="Raridade (comum..secreto (inclui incomum))",
+        placeholder="comum, incomum, raro, epico, lendario, mistico, secreto",
         max_length=20,
         required=True,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            if not _is_dono_bot(interaction.user.id):
+            if not _tem_acesso_comando(interaction.user.id, "tema"):
                 await interaction.response.send_message(
                     "❌ Apenas o dono do bot pode criar temas.", ephemeral=True
                 )
@@ -2246,6 +2840,11 @@ class ModalCriarTema(discord.ui.Modal, title="Criar Novo Tema"):
                 raridade=rar_chave,
                 cor_secundaria_hex=self.cor_secundaria_input.value or None,
             )
+            if self.evento_id:
+                if self.evento_id not in obter_eventos_registrados():
+                    raise ValueError("Evento não encontrado na lista de eventos registrados.")
+                info_tema["evento_id"] = self.evento_id
+                salvar_json(ARQUIVO_DADOS, dados_bot)
 
             await interaction.response.send_message(
                 f"✅ Tema **`{info_tema['nome']}`** (`{chave}`) criado!\n"
@@ -2260,6 +2859,10 @@ class ModalCriarTema(discord.ui.Modal, title="Criar Novo Tema"):
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
 class ModalEditarTema(discord.ui.Modal, title="Editar Tema Existente"):
+    def __init__(self, evento_id: str = ""):
+        super().__init__()
+        self.evento_input.default = evento_id[:40]
+
     tema_atual_input = discord.ui.TextInput(
         label="Chave/nome do tema atual",
         placeholder="Ex: aurora, noite, cyberpunk",
@@ -2279,15 +2882,21 @@ class ModalEditarTema(discord.ui.Modal, title="Editar Tema Existente"):
         required=False,
     )
     nova_raridade_input = discord.ui.TextInput(
-        label="Nova raridade (comum..secreto)",
+        label="Nova raridade (comum..secreto (inclui incomum))",
         placeholder="Vazio = manter atual",
         max_length=20,
         required=False,
     )
 
+    evento_input = discord.ui.TextInput(
+        label="Evento (vazio = loja normal)",
+        placeholder="Chave do evento registrado; vazio remove associação",
+        max_length=40, required=False,
+    )
+
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            if not _is_dono_bot(interaction.user.id):
+            if not _tem_acesso_comando(interaction.user.id, "tema"):
                 await interaction.response.send_message(
                     "❌ Apenas o dono do bot pode editar temas.", ephemeral=True
                 )
@@ -2339,6 +2948,14 @@ class ModalEditarTema(discord.ui.Modal, title="Editar Tema Existente"):
                 cor_hex=cor_final,
                 raridade=rar_final,
             )
+            evento_novo = self.evento_input.value.strip().lower()
+            if evento_novo and evento_novo not in obter_eventos_registrados():
+                raise ValueError("Evento não encontrado na lista de eventos registrados.")
+            if evento_novo:
+                atualizado["evento_id"] = evento_novo
+            else:
+                atualizado.pop("evento_id", None)
+            salvar_json(ARQUIVO_DADOS, dados_bot)
             rar_info = obter_info_raridade(rar_final)
             await interaction.response.send_message(
                 f"✅ Tema **`{atualizado['nome']}`** atualizado!\n"
@@ -2366,12 +2983,16 @@ class MenuTemaView(discord.ui.View):
     async def btn_criar_tema(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        if not _is_dono_bot(interaction.user.id):
+        if not _tem_acesso_comando(interaction.user.id, "tema"):
             await interaction.response.send_message(
                 "❌ Apenas o dono do bot pode criar temas.", ephemeral=True
             )
             return
-        await interaction.response.send_modal(ModalCriarTema())
+        await interaction.response.send_message(
+            "🎉 Selecione o evento ao qual este tema pertencerá:",
+            view=EventoAssociarView(self.autor_id, lambda evento: ModalCriarTema(evento)),
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="Editar Tema",
@@ -2382,13 +3003,21 @@ class MenuTemaView(discord.ui.View):
     async def btn_editar_tema(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ):
-        if not _is_dono_bot(interaction.user.id):
+        if not _tem_acesso_comando(interaction.user.id, "tema"):
             await interaction.response.send_message(
                 "❌ Apenas o dono do bot pode editar temas.", ephemeral=True
             )
             return
-        await interaction.response.send_modal(ModalEditarTema())
+        await interaction.response.send_message(
+            "🎉 Selecione o evento que ficará associado ao tema (ou loja normal):",
+            view=EventoAssociarView(self.autor_id, lambda evento: ModalEditarTema(evento)),
+            ephemeral=True,
+        )
 class ModalCriarTitulo(discord.ui.Modal, title="Criar Título"):
+    def __init__(self, evento_id: str = ""):
+        super().__init__()
+        self.evento_id = evento_id
+
     nome_input = discord.ui.TextInput(
         label="Nome do título",
         placeholder="Ex: Caçador Supremo",
@@ -2396,8 +3025,8 @@ class ModalCriarTitulo(discord.ui.Modal, title="Criar Título"):
         required=True,
     )
     raridade_input = discord.ui.TextInput(
-        label="Raridade (comum..secreto)",
-        placeholder="comum, raro, epico, lendario, mistico, secreto",
+        label="Raridade (comum..secreto (inclui incomum))",
+        placeholder="comum, incomum, raro, epico, lendario, mistico, secreto",
         max_length=20,
         required=True,
     )
@@ -2448,7 +3077,11 @@ class ModalCriarTitulo(discord.ui.Modal, title="Criar Título"):
                 "icone": icone_limpo,
                 "raridade": rar_chave,
                 "descricao": desc_limpa,
+                **({"evento_id": self.evento_id} if self.evento_id else {}),
             }
+            if self.evento_id and self.evento_id not in obter_eventos_registrados():
+                catalogo.pop(chave, None)
+                raise ValueError("Evento não encontrado na lista de eventos registrados.")
             dados_bot.setdefault("shop_prices", {}).setdefault("titulos", {})[
                 chave
             ] = preco_padrao_raridade(rar_chave)
@@ -2466,6 +3099,10 @@ class ModalCriarTitulo(discord.ui.Modal, title="Criar Título"):
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
 class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
+    def __init__(self, evento_id: str = ""):
+        super().__init__()
+        self.evento_input.default = evento_id[:40]
+
     titulo_atual_input = discord.ui.TextInput(
         label="Nome exato do título atual",
         placeholder="Ex: O Mais Honrando",
@@ -2479,7 +3116,7 @@ class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
         required=False,
     )
     nova_raridade_input = discord.ui.TextInput(
-        label="Nova raridade (comum..secreto)",
+        label="Nova raridade (comum..secreto (inclui incomum))",
         placeholder="Vazio = manter atual",
         max_length=20,
         required=False,
@@ -2489,6 +3126,12 @@ class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
         placeholder="Ex: 🔥, nenhum ou vazio",
         max_length=16,
         required=False,
+    )
+
+    evento_input = discord.ui.TextInput(
+        label="Evento (vazio = loja normal)",
+        placeholder="Chave do evento registrado; vazio remove associação",
+        max_length=40, required=False,
     )
 
     async def on_submit(self, interaction: discord.Interaction):
@@ -2543,7 +3186,11 @@ class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
                 "icone": icone_final,
                 "raridade": rar_final,
                 "descricao": item.get("descricao", ""),
+                **({"evento_id": self.evento_input.value.strip().lower()} if self.evento_input.value.strip() else {}),
             }
+            evento_novo = self.evento_input.value.strip().lower()
+            if evento_novo and evento_novo not in obter_eventos_registrados():
+                raise ValueError("Evento não encontrado na lista de eventos registrados.")
             dados_bot.setdefault("shop_prices", {}).setdefault("titulos", {})[
                 chave_nova
             ] = preco_padrao_raridade(rar_final)
@@ -2684,7 +3331,11 @@ class MenuTituloView(discord.ui.View):
                 "❌ Apenas o dono do bot pode criar títulos.", ephemeral=True
             )
             return
-        await interaction.response.send_modal(ModalCriarTitulo())
+        await interaction.response.send_message(
+            "🎉 Selecione o evento ao qual este título pertencerá:",
+            view=EventoAssociarView(self.autor_id, lambda evento: ModalCriarTitulo(evento)),
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="Editar",
@@ -2701,7 +3352,11 @@ class MenuTituloView(discord.ui.View):
                 "❌ Apenas o dono do bot pode editar títulos.", ephemeral=True
             )
             return
-        await interaction.response.send_modal(ModalEditarTitulo())
+        await interaction.response.send_message(
+            "🎉 Selecione o evento que ficará associado ao título (ou loja normal):",
+            view=EventoAssociarView(self.autor_id, lambda evento: ModalEditarTitulo(evento)),
+            ephemeral=True,
+        )
 
     @discord.ui.button(
         label="Remover",
@@ -3452,7 +4107,10 @@ class SorteioView(discord.ui.View):
 
         entradas = calcular_entradas_membro(membro, dados_g.get("bonus_cargos", {}))
         participantes_map[uid_str] = entradas
+        stats_conq = dados_bot.setdefault("conquistas_stats", {}).setdefault(uid_str, {})
+        stats_conq["sorteio_participacoes"] = int(stats_conq.get("sorteio_participacoes", 0) or 0) + 1
         salvar_json(ARQUIVO_DADOS, dados_bot)
+        bot.dispatch("conquista_verificar", membro.id)
 
         tot = total_tickets_sorteio(participantes_map)
         button.label = f"Participar ({tot})"
@@ -3499,12 +4157,18 @@ async def encerrar_sorteio_por_id(
     anunciar_no_canal: bool = True,
 ) -> tuple[bool, str]:
     sorteios_guild = dados_bot["giveaways"].setdefault(str(guild.id), {})
-    dados_g = sorteios_guild.get(str(giveaway_id))
+    giveaway_id = str(giveaway_id)
+    dados_g = sorteios_guild.get(giveaway_id)
     if not dados_g:
         return False, "Sorteio não encontrado."
 
-    task = sorteio_tasks.pop(str(giveaway_id), None)
-    if task and not task.done():
+    # Evita que a tarefa agendada e a verificação periódica encerrem/anunciem
+    # o mesmo sorteio duas vezes.
+    if not dados_g.get("ativo", False):
+        return True, f"Sorteio `{giveaway_id}` já estava encerrado."
+
+    task = sorteio_tasks.pop(giveaway_id, None)
+    if task and task is not asyncio.current_task() and not task.done():
         task.cancel()
 
     participantes_map = dados_g.get("participantes", {})
@@ -3512,10 +4176,16 @@ async def encerrar_sorteio_por_id(
         guild, participantes_map
     )
 
-    dados_g["ativo"] = False
     vencedores_qtd = int(dados_g.get("vencedores", 1))
     sorteados = sortear_vencedores_ponderado(participantes_map, vencedores_qtd)
+
+    # Salva o estado encerrado antes de qualquer chamada à API do Discord.
+    dados_g["ativo"] = False
     dados_g["vencedores_ids"] = sorteados
+    for uid_vencedor in sorteados:
+        stats_conq = dados_bot.setdefault("conquistas_stats", {}).setdefault(str(uid_vencedor), {})
+        stats_conq["sorteio_vitorias"] = int(stats_conq.get("sorteio_vitorias", 0) or 0) + 1
+        bot.dispatch("conquista_verificar", int(uid_vencedor))
     dados_g["registro_entradas"] = {
         "total_participantes": tot_participantes,
         "total_entradas": tot_entradas,
@@ -3527,37 +4197,72 @@ async def encerrar_sorteio_por_id(
     }
     salvar_json(ARQUIVO_DADOS, dados_bot)
 
-    canal = guild.get_channel(int(dados_g.get("canal_id", 0)))
+    canal_id = int(dados_g.get("canal_id", 0) or 0)
+    canal = guild.get_channel(canal_id)
+    if canal is None:
+        try:
+            canal = await guild.fetch_channel(canal_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            canal = None
+
     if isinstance(canal, discord.TextChannel):
+        # A mensagem original pode ter sido apagada. Isso não impede o
+        # encerramento nem o envio da mensagem separada com o resultado.
         try:
             msg = await canal.fetch_message(int(giveaway_id))
             view_encerrada = SorteioView(
-                giveaway_id=str(giveaway_id),
+                giveaway_id=giveaway_id,
                 total_tickets=tot_entradas,
                 ativo=False,
             )
             await msg.edit(
-                embed=montar_embed_sorteio(guild, dados_g), view=view_encerrada
+                embed=montar_embed_sorteio(guild, dados_g),
+                view=view_encerrada,
             )
-        except discord.HTTPException:
+        except discord.NotFound:
+            pass
+        except (discord.Forbidden, discord.HTTPException):
             pass
 
         if anunciar_no_canal:
-            premio = dados_g.get("premio", "Prêmio")
+            premio = str(dados_g.get("premio", "Prêmio"))
+            embed_resultado = discord.Embed(
+                title="🏆 Resultado do Sorteio",
+                description=(
+                    f"**Prêmio:** {premio}\n"
+                    f"**Sorteio:** `{giveaway_id}`\n"
+                    f"**Participantes:** {tot_participantes}\n"
+                    f"**Total de entradas:** {tot_entradas}"
+                ),
+                color=discord.Color.gold(),
+                timestamp=discord.utils.utcnow(),
+            )
+            if sorteados:
+                mencoes = "\n".join(
+                    f"🏅 <@{uid}>" for uid in sorteados
+                )
+                embed_resultado.add_field(
+                    name="🎉 Vencedor(es)",
+                    value=mencoes[:1024],
+                    inline=False,
+                )
+            else:
+                embed_resultado.add_field(
+                    name="Resultado",
+                    value="O sorteio terminou sem participantes válidos.",
+                    inline=False,
+                )
+            embed_resultado.set_footer(text=f"ID do Sorteio: {giveaway_id}")
+
             try:
-                if sorteados:
-                    mencoes = ", ".join(f"<@{uid}>" for uid in sorteados)
-                    cabecalho = (
-                        f"🎉 Parabéns {mencoes}! Vocês ganharam **{premio}** (ID: `{giveaway_id}`)!\n"
-                        f"🎟️ **Registro de entradas** (*{tot_participantes} participante(s) • {tot_entradas} entrada(s)*):\n"
-                    )
-                else:
-                    cabecalho = (
-                        f"🏁 O sorteio de **{premio}** (ID: `{giveaway_id}`) encerrou sem participantes válidos.\n"
-                        f"🎟️ **Registro de entradas** (*{tot_participantes} participante(s) • {tot_entradas} entrada(s)*):\n"
-                    )
-                await canal.send(f"{cabecalho}{registro_txt[:1700]}")
-            except discord.HTTPException:
+                await canal.send(
+                    embed=embed_resultado,
+                    allowed_mentions=discord.AllowedMentions(users=True),
+                )
+                # Registro para impedir anúncio duplicado após reinicialização.
+                dados_g["resultado_anunciado"] = True
+                salvar_json(ARQUIVO_DADOS, dados_bot)
+            except (discord.Forbidden, discord.HTTPException):
                 pass
 
     return True, f"Sorteio `{giveaway_id}` encerrado."
@@ -4225,7 +4930,13 @@ class MeuBot(commands.Bot):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
-        super().__init__(command_prefix="!", intents=intents)
+        async def prefixo_por_servidor(bot_instance, message):
+            prefixo = "s!"
+            if message.guild:
+                cfg = dados_bot.setdefault("prefixos_servidores", {})
+                prefixo = str(cfg.get(str(message.guild.id), "s!") or "s!")
+            return commands.when_mentioned_or(prefixo)(bot_instance, message)
+        super().__init__(command_prefix=prefixo_por_servidor, intents=intents)
 
     async def setup_hook(self):
         self.add_view(PainelTicketView())
@@ -4266,11 +4977,13 @@ class MeuBot(commands.Bot):
 bot = MeuBot()
 RARIDADES_BACKGROUND = [
     ("Comum", "comum"),
+    ("Incomum", "incomum"),
     ("Raro", "raro"),
     ("Épico", "epico"),
     ("Lendário", "lendario"),
     ("Místico", "mistico"),
     ("Secreto", "secreto"),
+    ("Especial (Tempo Limitado)", "especial"),
 ]
 def _obter_backgrounds_admin():
     return [
@@ -4329,6 +5042,7 @@ class BackgroundPreviewView(discord.ui.View):
         imagem_bytes,
         acao,
         caminho_antigo=None,
+        evento="",
     ):
         super().__init__(timeout=180)
 
@@ -4339,6 +5053,7 @@ class BackgroundPreviewView(discord.ui.View):
         self.imagem_bytes = imagem_bytes
         self.acao = acao
         self.caminho_antigo = caminho_antigo
+        self.evento = evento or ""
 
     async def interaction_check(self, interaction):
         if interaction.user.id != self.autor_id:
@@ -4436,6 +5151,7 @@ class BackgroundPreviewView(discord.ui.View):
                 self.nome,
                 self.raridade,
             )
+            dados_bot.setdefault("backgrounds_eventos", {})[self.nome.casefold()] = self.evento or ""
 
             definir_preco_loja(
                 "background",
@@ -4484,7 +5200,7 @@ class BackgroundPreviewView(discord.ui.View):
             view=self,
         )
 class ModalBackgroundCriar(discord.ui.Modal):
-    def __init__(self, autor_id):
+    def __init__(self, autor_id, evento_id=""):
         super().__init__(title="Criar Background")
 
         self.autor_id = autor_id
@@ -4497,7 +5213,7 @@ class ModalBackgroundCriar(discord.ui.Modal):
 
         self.raridade = discord.ui.TextInput(
             label="Raridade",
-            placeholder="comum, raro, epico, lendario, mistico ou secreto",
+            placeholder="comum, incomum, raro, epico, lendario, mistico, secreto ou especial",
             max_length=15,
         )
 
@@ -4505,6 +5221,14 @@ class ModalBackgroundCriar(discord.ui.Modal):
             label="Preço em Aura Coin",
             placeholder="Exemplo: 600",
             max_length=10,
+        )
+
+        self.evento = discord.ui.TextInput(
+            label="Evento (obrigatório para Especial)",
+            placeholder="Chave cadastrada em /ger-eventos",
+            required=False,
+            max_length=40,
+            default=evento_id[:40],
         )
 
         self.url = discord.ui.TextInput(
@@ -4517,6 +5241,7 @@ class ModalBackgroundCriar(discord.ui.Modal):
         self.add_item(self.nome)
         self.add_item(self.raridade)
         self.add_item(self.preco)
+        self.add_item(self.evento)
         self.add_item(self.url)
 
     async def on_submit(self, interaction):
@@ -4539,6 +5264,16 @@ class ModalBackgroundCriar(discord.ui.Modal):
                 ephemeral=True,
             )
             return
+
+        evento = (self.evento.value or "").strip().lower()
+        if raridade == "especial":
+            eventos_cfg = obter_eventos_registrados()
+            if evento not in eventos_cfg:
+                await interaction.response.send_message(
+                    "❌ Para raridade Especial, informe uma categoria de evento existente em `/ger-eventos`.",
+                    ephemeral=True,
+                )
+                return
 
         try:
             preco = int(self.preco.value)
@@ -4585,6 +5320,7 @@ class ModalBackgroundCriar(discord.ui.Modal):
             preco,
             imagem_bytes,
             "criar",
+            evento=evento,
         )
 
         arquivo = discord.File(
@@ -4599,7 +5335,7 @@ class ModalBackgroundCriar(discord.ui.Modal):
             ephemeral=True,
         )
 class ModalBackgroundEditar(discord.ui.Modal):
-    def __init__(self, autor_id, nome_atual, caminho):
+    def __init__(self, autor_id, nome_atual, caminho, evento_id=None):
         super().__init__(title="Editar Background")
 
         self.autor_id = autor_id
@@ -4628,9 +5364,16 @@ class ModalBackgroundEditar(discord.ui.Modal):
             max_length=500,
         )
 
+        self.evento = discord.ui.TextInput(
+            label="Evento (para raridade Especial)",
+            default=(evento_id if evento_id is not None else dados_bot.get("backgrounds_eventos", {}).get(self.nome_atual.casefold(), ""))[:40],
+            required=False,
+            max_length=40,
+        )
         self.add_item(self.raridade)
         self.add_item(self.preco)
         self.add_item(self.url)
+        self.add_item(self.evento)
 
     async def on_submit(self, interaction):
         raridade = normalizar_raridade(
@@ -4646,6 +5389,16 @@ class ModalBackgroundEditar(discord.ui.Modal):
                 ephemeral=True,
             )
             return
+
+        evento = (self.evento.value or "").strip().lower()
+        if raridade == "especial":
+            eventos_cfg = obter_eventos_registrados()
+            if evento not in eventos_cfg:
+                await interaction.response.send_message(
+                    "❌ Para raridade Especial, informe uma categoria de evento existente em `/ger-eventos`.",
+                    ephemeral=True,
+                )
+                return
 
         try:
             preco = int(self.preco.value)
@@ -4686,6 +5439,7 @@ class ModalBackgroundEditar(discord.ui.Modal):
             imagem_bytes,
             "editar",
             self.caminho,
+            evento=evento,
         )
 
         arquivo = discord.File(
@@ -4747,12 +5501,14 @@ class BackgroundSelecionarEditar(discord.ui.View):
             )
             return
 
-        await interaction.response.send_modal(
-            ModalBackgroundEditar(
+        evento_atual = dados_bot.get("backgrounds_eventos", {}).get(nome.casefold(), "")
+        await interaction.response.send_message(
+            "🎉 Selecione o evento que ficará associado ao background:",
+            view=EventoAssociarView(
                 self.autor_id,
-                nome,
-                caminho,
-            )
+                lambda evento: ModalBackgroundEditar(self.autor_id, nome, caminho, evento),
+            ),
+            ephemeral=True,
         )
 class BackgroundRemoverView(discord.ui.View):
     def __init__(self, autor_id, backgrounds):
@@ -4885,8 +5641,10 @@ class MenuBackgroundAdmin(discord.ui.View):
         row=0,
     )
     async def criar(self, interaction, button):
-        await interaction.response.send_modal(
-            ModalBackgroundCriar(self.autor_id)
+        await interaction.response.send_message(
+            "🎉 Selecione o evento associado ao background:",
+            view=EventoAssociarView(self.autor_id, lambda evento: ModalBackgroundCriar(self.autor_id, evento)),
+            ephemeral=True,
         )
 
     @discord.ui.button(
@@ -4938,64 +5696,75 @@ class MenuBackgroundAdmin(discord.ui.View):
             ),
             ephemeral=True,
         )
-class ModalCriarLayout(discord.ui.Modal, title="Criar/editar modelo de layout"):
+class ModalCriarLayout(discord.ui.Modal, title="Criar/editar layout em Python"):
     nome = discord.ui.TextInput(label="Nome do layout", max_length=60, required=True)
-    descricao = discord.ui.TextInput(label="Descrição", max_length=180, required=False, default="Modelo de organização do perfil")
-    configuracao_json = discord.ui.TextInput(
-        label="Posições dos elementos (JSON)",
+    descricao = discord.ui.TextInput(label="Descrição", max_length=180, required=False, default="Layout personalizado em Python")
+    codigo_fonte = discord.ui.TextInput(
+        label="Código-fonte Python (API ctx)",
         style=discord.TextStyle.paragraph,
         required=True,
         max_length=4000,
-        default=json.dumps(LAYOUT_PADRAO, ensure_ascii=False),
+        default='ctx.rounded_rectangle((20, 20, 1820, 620), radius=35, fill="#111827")\nctx.avatar((70, 150), 280)\nctx.text((400, 130), ctx.nome, size=64)\nctx.text((400, 220), ctx.titulo, size=34)\nctx.text((400, 300), ctx.bio, size=28)\nctx.text((400, 390), ctx.xp, size=30)\nctx.text((1450, 130), ctx.rank, size=42)\nctx.text((1450, 260), ctx.aura, size=38)\nctx.text((400, 560), ctx.rodape, size=24)',
     )
+    raridade_input = discord.ui.TextInput(
+        label="Raridade do layout",
+        placeholder="Comum, Incomum, Raro, Épico, Lendário, Místico, Secreto ou Especial",
+        required=True,
+        max_length=20,
+        default="Raro",
+    )
+    evento_input = discord.ui.TextInput(label="Evento (vazio = loja normal)", placeholder="Chave de um evento registrado", required=False, max_length=40)
 
-    def __init__(self, editar_id: Optional[str] = None):
+    def __init__(self, editar_id: Optional[str] = None, evento_id: str = ""):
         super().__init__()
         self.editar_id = editar_id
+        self.evento_input.default = evento_id[:40]
         if editar_id:
             info = listar_layouts().get(editar_id, {})
             self.nome.default = str(info.get("nome", editar_id))
             self.descricao.default = str(info.get("descricao", ""))
-            self.configuracao_json.default = json.dumps(
-                info.get("posicoes", LAYOUT_PADRAO), ensure_ascii=False
-            )[:4000]
+            self.codigo_fonte.default = str(info.get("codigo_fonte", ""))[:4000]
+            self.raridade_input.default = obter_info_raridade(info.get("raridade", "raro"))["nome"]
 
     async def on_submit(self, interaction: discord.Interaction):
         try:
-            config = json.loads(self.configuracao_json.value)
-            if not isinstance(config, dict):
-                raise ValueError("A configuração precisa ser um objeto JSON.")
-            obrigatorios = ("avatar", "nome", "titulo", "bio", "xp", "rank", "aura", "rodape")
-            for campo in obrigatorios:
-                if campo not in config or not isinstance(config[campo], dict):
-                    raise ValueError(f"O campo '{campo}' precisa existir e conter x/y.")
-                if "x" not in config[campo] or "y" not in config[campo]:
-                    raise ValueError(f"O campo '{campo}' precisa conter x e y.")
-                config[campo]["x"] = int(config[campo]["x"])
-                config[campo]["y"] = int(config[campo]["y"])
-                if not (0 <= config[campo]["x"] <= 1800 and 0 <= config[campo]["y"] <= 600):
-                    raise ValueError(f"As coordenadas de '{campo}' devem ficar dentro do cartão (1840x640).")
-            config["avatar"]["diametro"] = max(80, min(500, int(config["avatar"].get("diametro", 336))))
-            config["xp"]["largura"] = max(100, min(1200, int(config["xp"].get("largura", 980))))
-            config["xp"]["altura"] = max(12, min(100, int(config["xp"].get("altura", 48))))
+            codigo = validar_codigo_layout(self.codigo_fonte.value)
+            raridade_nova = normalizar_raridade(self.raridade_input.value, "")
+            if raridade_nova not in RARIDADES_INFO:
+                nomes = ", ".join(info["nome"] for info in RARIDADES_INFO.values())
+                raise ValueError(f"Raridade inválida. Escolha uma destas: {nomes}.")
+            evento_novo = self.evento_input.value.strip().lower()
+            if evento_novo and evento_novo not in obter_eventos_registrados():
+                raise ValueError("Evento não encontrado na lista de eventos registrados.")
             chave = _chave_layout(self.nome.value)
             if self.editar_id and self.editar_id != chave:
-                antigo = os.path.join(PASTA_MODELOS, f"{self.editar_id}.json")
-                if os.path.exists(antigo):
-                    os.remove(antigo)
-            salvar_layout_modelo(
-                self.nome.value,
-                self.descricao.value or "Modelo de organização do perfil",
-                config,
-            )
+                antigo = os.path.join(PASTA_MODELOS, f"{self.editar_id}.py")
+                if os.path.exists(antigo): os.remove(antigo)
+            salvar_layout_modelo(self.nome.value, self.descricao.value, codigo, raridade_nova)
+            caminho = os.path.join(PASTA_MODELOS, f"{chave}.py")
+            meta = _metadados_layouts_json()
+            meta.setdefault(chave, {})
+            meta[chave].update({
+                "nome": self.nome.value[:60],
+                "descricao": (self.descricao.value or "Layout personalizado em Python")[:180],
+                "raridade": raridade_nova,
+            })
+            salvar_json(ARQUIVO_DADOS, dados_bot)
+            if evento_novo:
+                dados_bot.setdefault("layouts_catalogo", {}).setdefault(chave, {})["evento_id"] = evento_novo
+            else:
+                dados_bot.setdefault("layouts_catalogo", {}).setdefault(chave, {}).pop("evento_id", None)
+            salvar_json(ARQUIVO_DADOS, dados_bot)
             await interaction.response.send_message(
-                f"✅ Layout **{self.nome.value}** salvo em `{PASTA_MODELOS}/{chave}.json`. Configure o preço com `/loja-config tipo:Layout item:{chave} preco:...`.",
+                f"✅ Layout **{self.nome.value}** salvo como código-fonte em `{caminho}`.\n"
+                f"Raridade: {obter_info_raridade(raridade_nova)['icone']} **{obter_info_raridade(raridade_nova)['nome']}**\n"
+                f"Preço padrão: **{preco_padrao_raridade(raridade_nova):,} Aura Coin**. Você pode personalizar com `/loja-config tipo:Layout item:{chave} preco:...`.",
                 ephemeral=True,
             )
         except Exception as erro:
-            await interaction.response.send_message(
-                f"❌ Não foi possível salvar o layout: {erro}", ephemeral=True
-            )
+            await interaction.response.send_message(f"❌ Não foi possível salvar o layout: {erro}", ephemeral=True)
+
+
 class MenuCriarLayout(discord.ui.View):
     def __init__(self, autor_id: int):
         super().__init__(timeout=180)
@@ -5003,19 +5772,31 @@ class MenuCriarLayout(discord.ui.View):
         opcoes = [discord.SelectOption(label="Criar layout", value="criar", emoji="➕"), discord.SelectOption(label="Editar layout", value="editar", emoji="📝"), discord.SelectOption(label="Pré-visualizar layout", value="preview", emoji="👁️"), discord.SelectOption(label="Remover layout", value="remover", emoji="🗑️")]
         select = discord.ui.Select(placeholder="Escolha uma ação", options=opcoes)
         async def callback(interaction: discord.Interaction):
-            if interaction.user.id != self.autor_id or not _is_dono_bot(interaction.user.id):
+            if interaction.user.id != self.autor_id or not _tem_acesso_comando(interaction.user.id, "criar-layout"):
                 await interaction.response.send_message("Apenas o dono do bot pode usar este menu.", ephemeral=True); return
             acao = select.values[0]
             layouts = listar_layouts()
             if acao == "criar":
-                await interaction.response.send_modal(ModalCriarLayout()); return
+                await interaction.response.send_message(
+                    "🎉 Selecione o evento associado ao layout:",
+                    view=EventoAssociarView(self.autor_id, lambda evento: ModalCriarLayout(evento_id=evento)),
+                    ephemeral=True,
+                ); return
             if not layouts:
                 await interaction.response.send_message("Não existem layouts na pasta modelos.", ephemeral=True); return
             op = [discord.SelectOption(label=str(v.get("nome", k))[:100], value=k) for k, v in list(layouts.items())[:25]]
             escolha = discord.ui.Select(placeholder="Selecione o layout", options=op)
             async def escolher(inter: discord.Interaction):
                 if acao == "editar":
-                    await inter.response.send_modal(ModalCriarLayout(escolha.values[0])); return
+                    chave_editar = escolha.values[0]
+                    await inter.response.send_message(
+                        "🎉 Selecione o evento que ficará associado ao layout:",
+                        view=EventoAssociarView(
+                            self.autor_id,
+                            lambda evento: ModalCriarLayout(chave_editar, evento),
+                        ),
+                        ephemeral=True,
+                    ); return
                 chave = escolha.values[0]
                 if acao == "preview":
                     await inter.response.defer(ephemeral=True, thinking=True)
@@ -5033,7 +5814,7 @@ class MenuCriarLayout(discord.ui.View):
                     except Exception as erro:
                         await inter.followup.send(f"Não consegui gerar a prévia: {erro}", ephemeral=True)
                     return
-                for ext_rem in (".json", ".png"):
+                for ext_rem in (".py", ".json", ".png"):
                     caminho = os.path.join(PASTA_MODELOS, f"{chave}{ext_rem}")
                     try:
                         if os.path.exists(caminho):
@@ -5071,6 +5852,10 @@ class DropAuraView(discord.ui.View):
         self.participantes.add(interaction.user.id)
         carteira = get_econ_user(interaction.guild_id or 0, interaction.user.id)
         carteira["aura"] = int(carteira.get("aura", 0)) + self.valor
+        registrar_transacao(
+            interaction.user.id, "drop", self.valor, "entrada",
+            "Resgatou um drop de Aura Coin", interaction.guild_id,
+        )
         salvar_json(ARQUIVO_DADOS, dados_bot)
         await interaction.response.send_message(f"Você recebeu **+{self.valor:,} Aura Coin**! Saldo global: **{carteira['aura']:,} AC**.".replace(",", "."), ephemeral=True)
         if len(self.participantes) >= self.vencedores:
@@ -5114,7 +5899,17 @@ async def montar_e_enviar_cartao(
     )
 
     arquivo = discord.File(fp=imagem_buf, filename=f"perfil-{membro.id}.png")
-    await interaction.followup.send(file=arquivo)
+    texto_conquistas = ""
+    try:
+        with open("conquistas_data.json", "r", encoding="utf-8") as f:
+            conq_data = json.load(f)
+        equipadas = conq_data.get("usuarios", {}).get(str(membro.id), {}).get("equipadas", [])[:5]
+        nomes_conq = [conq_data.get("conquistas", {}).get(k, {}).get("nome", k) for k in equipadas]
+        if nomes_conq:
+            texto_conquistas = "🏆 **Conquistas:** " + " • ".join(nomes_conq)
+    except (OSError, json.JSONDecodeError, AttributeError):
+        pass
+    await interaction.followup.send(content=texto_conquistas or None, file=arquivo)
 async def _autocomplete_titulos_disponiveis(
     interaction: discord.Interaction, current: str
 ) -> list[app_commands.Choice[str]]:
@@ -5224,6 +6019,14 @@ class PerfilEditorView(discord.ui.View):
             ),
             color=discord.Color.from_rgb(*cor_tema),
         )
+        try:
+            with open("conquistas_data.json", "r", encoding="utf-8") as f:
+                conq_data = json.load(f)
+            equipadas = conq_data.get("usuarios", {}).get(str(self.autor_id), {}).get("equipadas", [])
+            nomes_conq = [conq_data.get("conquistas", {}).get(k, {}).get("nome", k) for k in equipadas[:5]]
+            embed.add_field(name=f"🏆 Conquistas equipadas ({len(nomes_conq)}/5)", value=" • ".join(nomes_conq) if nomes_conq else "Nenhuma", inline=False)
+        except (OSError, json.JSONDecodeError, AttributeError):
+            pass
         embed.set_footer(
             text="A prévia é atualizada automaticamente após cada alteração."
         )
@@ -5407,26 +6210,50 @@ class PerfilEditorView(discord.ui.View):
         layouts = []
         catalogo_layouts = listar_layouts()
         for item in inv.get("layouts", []):
-            chave = str(item).lower()
+            chave = _chave_layout(str(item))
             if chave in catalogo_layouts and chave not in layouts:
                 layouts.append(chave)
-        if layouts:
-            opcoes_layout = [discord.SelectOption(
-                label=str(catalogo_layouts[chave].get("nome", chave))[:100],
-                value=chave, default=str(perfil.get("layout", "padrao")).lower() == chave
-            ) for chave in layouts[:25]]
-            select_layout = discord.ui.Select(placeholder="Equipar layout comprado", options=opcoes_layout, row=3)
-            async def layout_cb(interaction: discord.Interaction):
-                if interaction.user.id != self.autor_id:
-                    await interaction.response.send_message("Este menu pertence a outro usuário.", ephemeral=True)
+
+        layout_atual = _chave_layout(perfil.get("layout", "padrao")) or "padrao"
+        opcoes_layout = [discord.SelectOption(
+            label="Padrão",
+            value=LAYOUT_PADRAO_CHAVE,
+            description="Voltar à organização original do perfil",
+            default=layout_atual == LAYOUT_PADRAO_CHAVE,
+        )]
+        for chave in layouts:
+            info_layout = catalogo_layouts[chave]
+            rar_info = obter_info_raridade(info_layout.get("raridade", "raro"))
+            opcoes_layout.append(discord.SelectOption(
+                label=f"{rar_info['icone']} {str(info_layout.get('nome', chave))}"[:100],
+                value=chave,
+                description=f"{rar_info['nome']} • {info_layout.get('descricao', 'Layout de perfil')}"[:100],
+                default=layout_atual == chave,
+            ))
+        select_layout = discord.ui.Select(
+            placeholder="📐 Escolher layout do perfil",
+            options=opcoes_layout[:25],
+            row=3,
+            min_values=1,
+            max_values=1,
+        )
+        async def layout_cb(interaction: discord.Interaction):
+            if interaction.user.id != self.autor_id:
+                await interaction.response.send_message("Este menu pertence a outro usuário.", ephemeral=True)
+                return
+            chave = select_layout.values[0]
+            if chave != LAYOUT_PADRAO_CHAVE:
+                inv_atual = get_inv_user(self.autor_id)
+                possui = any(_chave_layout(str(item)) == chave for item in inv_atual.get("layouts", []))
+                if chave not in listar_layouts() or not possui:
+                    await interaction.response.send_message("Você não possui esse layout ou ele não está mais disponível.", ephemeral=True)
                     return
-                chave = select_layout.values[0]
-                perfil_atual = get_profile_user(self.autor_id)
-                perfil_atual["layout"] = chave
-                salvar_json(ARQUIVO_DADOS, dados_bot)
-                await self.atualizar_preview(interaction)
-            select_layout.callback = layout_cb
-            self.add_item(select_layout)
+            perfil_atual = get_profile_user(self.autor_id)
+            perfil_atual["layout"] = chave
+            salvar_json(ARQUIVO_DADOS, dados_bot)
+            await self.atualizar_preview(interaction)
+        select_layout.callback = layout_cb
+        self.add_item(select_layout)
 
         titulos = [
             item
@@ -5475,6 +6302,57 @@ class PerfilEditorView(discord.ui.View):
 
             select_titulo.callback = titulo_cb
             self.add_item(select_titulo)
+
+    @discord.ui.button(label="Conquistas", style=discord.ButtonStyle.secondary, emoji="🏆", row=4)
+    async def abrir_conquistas(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id:
+            return await interaction.response.send_message("Este menu pertence a outro usuário.", ephemeral=True)
+        try:
+            with open("conquistas_data.json", "r", encoding="utf-8") as f:
+                cd = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            cd = {"conquistas": {}, "usuarios": {}}
+        desbloq = cd.get("usuarios", {}).get(str(self.autor_id), {}).get("desbloqueadas", [])
+        if not desbloq:
+            return await interaction.response.send_message("Você ainda não possui conquistas desbloqueadas.", ephemeral=True)
+
+        class GerenciarConquistasPerfil(discord.ui.View):
+            def __init__(self):
+                super().__init__(timeout=120); self.selecionada = None
+                opcoes = [discord.SelectOption(label=str(cd.get("conquistas", {}).get(k, {}).get("nome", k))[:100], value=k) for k in desbloq[:25]]
+                sel = discord.ui.Select(placeholder="Escolha uma conquista", options=opcoes)
+                async def selecionar(i):
+                    if i.user.id != self_outer.autor_id:
+                        return await i.response.send_message("Este menu pertence a outro usuário.", ephemeral=True)
+                    self.selecionada = sel.values[0]
+                    await i.response.send_message("Conquista selecionada. Escolha Equipar ou Remover.", ephemeral=True)
+                sel.callback = selecionar; self.add_item(sel)
+            async def alterar(self, i, remover):
+                if i.user.id != self_outer.autor_id:
+                    return await i.response.send_message("Este menu pertence a outro usuário.", ephemeral=True)
+                if not self.selecionada:
+                    return await i.response.send_message("Selecione uma conquista primeiro.", ephemeral=True)
+                try:
+                    with open("conquistas_data.json", "r", encoding="utf-8") as f: atual = json.load(f)
+                except (OSError, json.JSONDecodeError): atual = {"usuarios": {}}
+                reg = atual.setdefault("usuarios", {}).setdefault(str(self_outer.autor_id), {"desbloqueadas": [], "equipadas": []})
+                equip = reg.setdefault("equipadas", []); key = self.selecionada
+                if remover:
+                    if key not in equip: return await i.response.send_message("Essa conquista não está equipada.", ephemeral=True)
+                    equip.remove(key); msg = "Conquista removida do perfil."
+                else:
+                    if key in equip: return await i.response.send_message("Essa conquista já está equipada.", ephemeral=True)
+                    if len(equip) >= 5: return await i.response.send_message("Você já equipou o máximo de 5 conquistas.", ephemeral=True)
+                    equip.append(key); msg = "Conquista equipada no perfil!"
+                with open("conquistas_data.json", "w", encoding="utf-8") as f: json.dump(atual, f, indent=2, ensure_ascii=False)
+                await i.response.send_message("✅ " + msg, ephemeral=True)
+            @discord.ui.button(label="Equipar", style=discord.ButtonStyle.success, emoji="⭐")
+            async def equipar(self, i, b): await self.alterar(i, False)
+            @discord.ui.button(label="Remover", style=discord.ButtonStyle.danger, emoji="➖")
+            async def remover(self, i, b): await self.alterar(i, True)
+
+        self_outer = self
+        await interaction.response.send_message("Gerencie as conquistas exibidas no perfil (máximo 5):", view=GerenciarConquistasPerfil(), ephemeral=True)
 
     @discord.ui.button(
         label="Editar biografia",

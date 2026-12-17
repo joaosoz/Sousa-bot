@@ -17,52 +17,83 @@ async def on_app_command_error(
     else:
         await interaction.response.send_message(msg, ephemeral=True)
 async def on_ready():
+    from bot.sistemas.xp import iniciar_verificacao_membros_xp
+    iniciar_verificacao_membros_xp()
+
     pasta_bg = _garantir_pasta_background()
     print(f"Bot conectado como {bot.user} (ID: {bot.user.id})")
     print(f"Pasta Background ativa: {pasta_bg}")
     print("Comandos de barra sincronizados!")
     print("-----------------------------------------")
+async def _enviar_mensagem_boasvindas(member: discord.Member, saida: bool = False):
+    cfg = get_server_cfg(member.guild.id)
+    if saida:
+        if not cfg.get("goodbye_enabled", True):
+            return
+    elif not cfg.get("welcome_enabled", True):
+        return
+    canal_id = cfg.get("boasvindas_id")
+    canal = member.guild.get_channel(canal_id) if canal_id else None
+    if not isinstance(canal, discord.TextChannel):
+        return
+    w = cfg.get("welcome_message", {})
+    padrao = (f"**{member.display_name}** saiu do servidor." if saida else
+              "Olá {user}, seja bem-vindo(a) ao **{server}**! Agora somos **{member_count}** membros.")
+    texto = (w.get("description") or padrao)
+    texto = (texto.replace("{user}", member.mention)
+                  .replace("{username}", member.name)
+                  .replace("{server}", member.guild.name)
+                  .replace("{member_count}", str(member.guild.member_count or 0)))
+    if saida:
+        embed = discord.Embed(title="👋 Até logo!", description=texto,
+                              color=discord.Color.orange(), timestamp=datetime.datetime.now(datetime.timezone.utc))
+        if cfg.get("welcome_show_avatar", True):
+            embed.set_thumbnail(url=member.display_avatar.url)
+        try:
+            await canal.send(embed=embed if cfg.get("welcome_embed", True) else None,
+                             content=None if cfg.get("welcome_embed", True) else texto)
+        except discord.HTTPException:
+            pass
+        return
+    if cfg.get("welcome_embed", True):
+        embed = discord.Embed(title=w.get("title") or None, description=texto or None,
+                              color=discord.Color.green(), timestamp=datetime.datetime.now(datetime.timezone.utc))
+        if w.get("footer"):
+            embed.set_footer(text=w["footer"])
+        if cfg.get("welcome_show_avatar", True):
+            embed.set_thumbnail(url=member.display_avatar.url)
+        elif w.get("thumbnail"):
+            embed.set_thumbnail(url=w["thumbnail"])
+        if w.get("image"):
+            embed.set_image(url=w["image"])
+        try:
+            await canal.send(embed=embed)
+        except discord.HTTPException:
+            pass
+    else:
+        try:
+            await canal.send(texto)
+        except discord.HTTPException:
+            pass
+
+
 async def on_member_join(member: discord.Member):
     cfg = get_server_cfg(member.guild.id)
-
     autorole_id = cfg.get("autorole_id")
-    if autorole_id:
+    if cfg.get("autorole_enabled", True) and autorole_id:
         cargo = member.guild.get_role(autorole_id)
         if cargo:
             try:
                 await member.add_roles(cargo, reason="Auto-role ao entrar no servidor")
             except discord.HTTPException:
                 pass
+    await _enviar_mensagem_boasvindas(member, saida=False)
 
-    boasvindas_id = cfg.get("boasvindas_id")
-    if boasvindas_id:
-        canal = member.guild.get_channel(boasvindas_id)
-        if isinstance(canal, discord.TextChannel):
-            embed = discord.Embed(
-                title="👋 Bem-vindo(a)!",
-                description=(
-                    f"Olá {member.mention}, seja bem-vindo(a) ao **{member.guild.name}**!\n"
-                    f"Agora somos **{member.guild.member_count}** membros."
-                ),
-                color=discord.Color.green(),
-                timestamp=datetime.datetime.now(datetime.timezone.utc),
-            )
-            embed.set_thumbnail(url=member.display_avatar.url)
-            await canal.send(embed=embed)
+
 async def on_member_remove(member: discord.Member):
-    cfg = get_server_cfg(member.guild.id)
-    boasvindas_id = cfg.get("boasvindas_id")
-    if boasvindas_id:
-        canal = member.guild.get_channel(boasvindas_id)
-        if isinstance(canal, discord.TextChannel):
-            embed = discord.Embed(
-                title="👋 Até logo!",
-                description=f"**{member.display_name}** (`{member.name}`) saiu do servidor.",
-                color=discord.Color.orange(),
-                timestamp=datetime.datetime.now(datetime.timezone.utc),
-            )
-            embed.set_thumbnail(url=member.display_avatar.url)
-            await canal.send(embed=embed)
+    # A limpeza do XP é feita pela verificação periódica de presença no servidor.
+    await _enviar_mensagem_boasvindas(member, saida=True)
+
 async def on_message_delete(message: discord.Message):
     if not message.guild or message.author.bot:
         return
@@ -104,33 +135,8 @@ async def on_message(message: discord.Message):
     if message.author.bot or not message.guild:
         return
 
-    chave = (message.guild.id, message.author.id)
-    agora = asyncio.get_running_loop().time()
-    if agora - xp_cooldowns.get(chave, 0.0) >= 45.0:
-        xp_cooldowns[chave] = agora
-        lvl_data = get_level_user(message.guild.id, message.author.id)
-        ganho_xp = random.randint(12, 24)
-        lvl_data["xp"] += ganho_xp
-        subiu = False
-
-        while lvl_data["xp"] >= xp_para_proximo_nivel(lvl_data["level"]):
-            lvl_data["xp"] -= xp_para_proximo_nivel(lvl_data["level"])
-            lvl_data["level"] += 1
-            subiu = True
-
-        salvar_json(ARQUIVO_DADOS, dados_bot)
-
-        if subiu:
-            recompensa_aura = lvl_data["level"] * 25
-            econ_data = get_econ_user(message.guild.id, message.author.id)
-            econ_data["aura"] += recompensa_aura
-            salvar_json(ARQUIVO_DADOS, dados_bot)
-            try:
-                await message.channel.send(
-                    f"🌟 Parabéns {message.author.mention}! Você alcançou o **Nível {lvl_data['level']}** e ganhou **+{recompensa_aura} Aura Coin**!"
-                )
-            except discord.HTTPException:
-                pass
+    from bot.sistemas.xp import processar_mensagem_xp
+    await processar_mensagem_xp(message)
 
     if message.content.lower() == "olá":
         await message.channel.send(
