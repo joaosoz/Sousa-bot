@@ -1,0 +1,241 @@
+{
+  "eventos": {
+    "natal": {
+      "id": "natal",
+      "nome": "Natal",
+      "descricao": "Evento sazonal global: Natal.",
+      "inicio": "12-01",
+      "fim": "01-01",
+      "moeda": "Estrela Natalina",
+      "icone": "🎄",
+      "recompensa": 25,
+      "missoes": 3,
+      "loja": [
+        [
+          "Background Neve Mágica",
+          "background",
+          500
+        ],
+        [
+          "Título Espírito Natalino",
+          "titulo",
+          350
+        ],
+        [
+          "Tema Natal Iluminado",
+          "tema",
+          450
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "ativo"
+    },
+    "ano_novo": {
+      "id": "ano_novo",
+      "nome": "Ano Novo",
+      "descricao": "Evento sazonal global: Ano Novo.",
+      "inicio": "01-01",
+      "fim": "01-10",
+      "moeda": "Ficha da Virada",
+      "icone": "🎆",
+      "recompensa": 20,
+      "missoes": 3,
+      "loja": [
+        [
+          "Título Nova Jornada",
+          "titulo",
+          300
+        ],
+        [
+          "Tema Réveillon",
+          "tema",
+          400
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    },
+    "carnaval": {
+      "id": "carnaval",
+      "nome": "Carnaval",
+      "descricao": "Evento sazonal global: Carnaval.",
+      "inicio": "02-13",
+      "fim": "02-20",
+      "moeda": "Confete",
+      "icone": "🎭",
+      "recompensa": 20,
+      "missoes": 3,
+      "loja": [
+        [
+          "Título Rei da Folia",
+          "titulo",
+          350
+        ],
+        [
+          "Background Carnaval",
+          "background",
+          500
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    },
+    "pascoa": {
+      "id": "pascoa",
+      "nome": "Páscoa",
+      "descricao": "Evento sazonal global: Páscoa.",
+      "inicio": "04-01",
+      "fim": "04-07",
+      "moeda": "Ovo Dourado",
+      "icone": "🐰",
+      "recompensa": 20,
+      "missoes": 3,
+      "loja": [
+        [
+          "Título Guardião dos Ovos",
+          "titulo",
+          350
+        ],
+        [
+          "Tema Primavera",
+          "tema",
+          400
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    },
+    "dia_dos_namorados": {
+      "id": "dia_dos_namorados",
+      "nome": "Dia dos Namorados",
+      "descricao": "Evento sazonal global: Dia dos Namorados.",
+      "inicio": "06-10",
+      "fim": "06-14",
+      "moeda": "Coração",
+      "icone": "💝",
+      "recompensa": 15,
+      "missoes": 2,
+      "loja": [
+        [
+          "Título Colecionador de Afeto",
+          "titulo",
+          300
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    },
+    "festa_junina": {
+      "id": "festa_junina",
+      "nome": "Festa Junina",
+      "descricao": "Evento sazonal global: Festa Junina.",
+      "inicio": "06-15",
+      "fim": "06-30",
+      "moeda": "Prenda",
+      "icone": "🌽",
+      "recompensa": 25,
+      "missoes": 3,
+      "loja": [
+        [
+          "Título Lenda do Arraiá",
+          "titulo",
+          350
+        ],
+        [
+          "Background Arraiá",
+          "background",
+          500
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    },
+    "independencia": {
+      "id": "independencia",
+      "nome": "Independência do Brasil",
+      "descricao": "Evento sazonal global: Independência do Brasil.",
+      "inicio": "09-01",
+      "fim": "09-07",
+      "moeda": "Selo Nacional",
+      "icone": "🇧🇷",
+      "recompensa": 20,
+      "missoes": 2,
+      "loja": [
+        [
+          "Título Orgulho Nacional",
+          "titulo",
+          300
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    },
+    "halloween": {
+      "id": "halloween",
+      "nome": "Halloween",
+      "descricao": "Evento sazonal global: Halloween.",
+      "inicio": "10-25",
+      "fim": "10-31",
+      "moeda": "Doce Assombrado",
+      "icone": "🎃",
+      "recompensa": 25,
+      "missoes": 3,
+      "loja": [
+        [
+          "Background Noite Assombrada",
+          "background",
+          500
+        ],
+        [
+          "Título Mestre das Travessuras",
+          "titulo",
+          350
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    },
+    "black_friday": {
+      "id": "black_friday",
+      "nome": "Black Friday",
+      "descricao": "Evento sazonal global: Black Friday.",
+      "inicio": "11-27",
+      "fim": "11-30",
+      "moeda": "Cupom",
+      "icone": "🛍️",
+      "recompensa": 10,
+      "missoes": 1,
+      "loja": [
+        [
+          "Título Caçador de Ofertas",
+          "titulo",
+          250
+        ]
+      ],
+      "programado": true,
+      "criado_em": "sistema",
+      "estado": "encerrado"
+    }
+  },
+  "usuarios": {
+    "1319474291376656437": {
+      "natal": {
+        "pontos": 725,
+        "mensagens": 29,
+        "missoes": [],
+        "compras": [],
+        "participou": true
+      }
+    }
+  },
+  "historico": [],
+  "custom": {}
+}
