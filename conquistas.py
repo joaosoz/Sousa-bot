@@ -17,7 +17,7 @@ def _is_owner(i): return _is_dono_bot(i.user.id)
 class CriarConquistaModal(discord.ui.Modal, title="Criar conquista"):
     nome=discord.ui.TextInput(label="Nome",max_length=70,required=True)
     raridade=discord.ui.TextInput(label="Raridade",placeholder="comum, raro, epico, lendario...",max_length=24,required=True)
-    requisito=discord.ui.TextInput(label="Código-fonte do requisito (Python)",style=discord.TextStyle.paragraph,max_length=4000,required=True,placeholder="def verificar(usuario, dados):\\n    return dados.get('mensagens', 0) >= 10")
+    requisito=discord.ui.TextInput(label="Código-fonte do requisito (Python)",style=discord.TextStyle.paragraph,max_length=4000,required=True,placeholder="def verificar(usuario, dados):\n    return dados.get('mensagens', 0) >= 10")
     sub=discord.ui.TextInput(label="Sub-raridade (opcional)",placeholder="Tempo Limitado",max_length=40,required=False)
     descricao=discord.ui.TextInput(label="Descrição (opcional)",style=discord.TextStyle.paragraph,max_length=250,required=False)
     def __init__(self, autor): super().__init__(); self.autor=autor
@@ -41,7 +41,7 @@ class CategoriaConquistaView(discord.ui.View):
             _salvar(fresh)
             if cat=="limitado":
                 eventos=fresh.get('eventos',{})
-                if not eventos: return await i.response.send_message("Categoria salva. Cadastre um evento em `/ger-eventos` e depois associe-o em `/conquista-editar`.",ephemeral=True)
+                if not eventos: return await i.response.send_message("Categoria salva. Cadastre um evento em `/ger-eventos` e depois associe-o pelo painel `/ger-conquistas`.",ephemeral=True)
                 ev=discord.ui.Select(placeholder="Evento de tempo limitado",options=[discord.SelectOption(label=str(v.get('nome',k))[:100],value=k) for k,v in list(eventos.items())[:25]])
                 vw=discord.ui.View(timeout=120)
                 async def evcb(j):
@@ -175,27 +175,6 @@ async def ger_conquistas(i:discord.Interaction):
     if not _is_owner(i): return await i.response.send_message("Apenas o dono pode gerenciar conquistas.",ephemeral=True)
     d=_dados(); e=discord.Embed(title="🏆 Gerenciador de Conquistas",description=f"Conquistas cadastradas: **{len(d['conquistas'])}**\nUse os botões para criar, editar e remover.",color=discord.Color.gold())
     await i.response.send_message(embed=e,view=MenuConquistas(i.user.id),ephemeral=True)
-
-@bot.tree.command(name="conquista-editar",description="[DONO] Edita categoria, raridade ou evento de uma conquista")
-@app_commands.describe(chave="Chave da conquista",categoria="Categoria",evento="Evento (para Tempo Limitado)")
-async def conquista_editar(i:discord.Interaction,chave:str,categoria:str,evento:Optional[str]=None,raridade:Optional[str]=None,sub_raridade:Optional[str]=None,descricao:Optional[str]=None):
-    if not _is_owner(i): return await i.response.send_message("Apenas o dono pode editar conquistas.",ephemeral=True)
-    d=_dados(); c=d['conquistas'].get(_slug(chave))
-    if not c: return await i.response.send_message("Conquista não encontrada.",ephemeral=True)
-    if categoria.lower() not in d['categorias']: return await i.response.send_message("Categoria não cadastrada.",ephemeral=True)
-    if categoria.lower()=="limitado" and (not evento or evento not in d['eventos']): return await i.response.send_message("Escolha um evento cadastrado para a sub-raridade Tempo Limitado.",ephemeral=True)
-    c['categoria']=categoria.lower(); c['evento']=evento or ""
-    if raridade: c['raridade']=raridade.lower()
-    if sub_raridade is not None: c['sub_raridade']=sub_raridade
-    if descricao is not None: c['descricao']=descricao
-    _salvar(d); await i.response.send_message("✅ Conquista atualizada.",ephemeral=True)
-
-@bot.tree.command(name="conquista-remover",description="[DONO] Remove uma conquista do catálogo")
-async def conquista_remover(i:discord.Interaction,chave:str):
-    if not _is_owner(i): return await i.response.send_message("Apenas o dono pode remover conquistas.",ephemeral=True)
-    d=_dados(); c=d['conquistas'].pop(_slug(chave),None)
-    if not c: return await i.response.send_message("Conquista não encontrada.",ephemeral=True)
-    _salvar(d); await i.response.send_message(f"🗑️ Conquista **{c.get('nome')}** removida.",ephemeral=True)
 
 @bot.tree.command(name="ger-eventos-categorias",description="[DONO] Gerencia categorias legadas de eventos")
 @app_commands.choices(acao=[app_commands.Choice(name="Criar",value="criar"),app_commands.Choice(name="Editar",value="editar"),app_commands.Choice(name="Remover",value="remover")])
@@ -426,12 +405,47 @@ class MinhasConquistasView(discord.ui.View):
     async def remover(self, interaction: discord.Interaction, button: discord.ui.Button):
         await self._alterar(interaction, True)
 
-@bot.tree.command(name="minhas-conquistas",description="Visualiza, equipa e remove suas conquistas (10 por página)")
-async def minhas_conquistas(i:discord.Interaction):
-    d=_dados(); u=d['usuarios'].get(str(i.user.id),{}); desbloq=u.get('desbloqueadas',[]); equip=u.get('equipadas',[])
-    linhas=[f"• {'⭐' if k in equip else '🏅'} {d['conquistas'].get(k,{}).get('nome',k)}" for k in desbloq]
-    view=MinhasConquistasView(i.user.id,desbloq) if desbloq else None
-    await i.response.send_message("🏆 **Suas conquistas**\n"+("\n".join(linhas) if linhas else "Você ainda não desbloqueou conquistas.")+f"\n\nEquipadas: **{len(equip)}/5**",view=view,ephemeral=True)
+@bot.tree.command(name="conquistas-ver", description="Visualiza suas conquistas ou as de outro usuário")
+@app_commands.describe(membro="Usuário cujas conquistas deseja consultar")
+async def conquistas_ver(i: discord.Interaction, membro: Optional[discord.Member] = None):
+    alvo = membro or i.user
+    d = _dados()
+    usuario = d.get("usuarios", {}).get(str(alvo.id), {})
+    desbloqueadas = usuario.get("desbloqueadas", [])
+    equipadas = usuario.get("equipadas", [])
+
+    catalogo = d.get("conquistas", {})
+    validas = [chave for chave in desbloqueadas if chave in catalogo]
+    equipadas = [chave for chave in equipadas if chave in catalogo]
+
+    linhas = []
+    for chave in validas:
+        conquista = catalogo[chave]
+        nome = str(conquista.get("nome", chave))
+        raridade = str(conquista.get("raridade", "comum")).replace("_", " ").title()
+        marcador = "⭐" if chave in equipadas else "🏅"
+        linhas.append(f"{marcador} **{nome}** · {raridade}")
+
+    titulo = "🏆 Suas conquistas" if alvo.id == i.user.id else f"🏆 Conquistas de {alvo.display_name}"
+    embed = discord.Embed(
+        title=titulo,
+        description=" | ".join(linhas) if linhas else "Este usuário ainda não desbloqueou conquistas.",
+        color=discord.Color.gold()
+    )
+    embed.set_thumbnail(url=alvo.display_avatar.url)
+    embed.add_field(name="🏅 Desbloqueadas", value=str(len(validas)), inline=True)
+    embed.add_field(name="⭐ Equipadas", value=f"{len(equipadas)}/5", inline=True)
+    embed.set_footer(text="⭐ = conquista equipada no perfil")
+
+    # Somente o próprio usuário pode alterar suas conquistas.
+    view = MinhasConquistasView(i.user.id, validas) if validas and alvo.id == i.user.id else None
+
+    # Algumas versões do discord.py/py-cord não aceitam view=None.
+    # Na consulta de outro usuário, envie apenas o embed, sem controles de edição.
+    if view is not None:
+        await i.response.send_message(embed=embed, view=view, ephemeral=True)
+    else:
+        await i.response.send_message(embed=embed, ephemeral=True)
 
 @bot.tree.command(name="conquistas-rank",description="Ranking de conquistas global ou local")
 @app_commands.choices(escopo=[app_commands.Choice(name="Global",value="global"),app_commands.Choice(name="Local",value="local")])

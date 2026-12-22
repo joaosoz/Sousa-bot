@@ -1200,8 +1200,8 @@ def definir_preco_loja(tipo: str, item_id: str, preco: int) -> str:
 # ---------------------------------------------------------------------------
 LOJA_INTERVALO_SEGUNDOS = 6 * 60 * 60
 LOJA_CHANCES_RARIDADE = {
-    "comum": 50, "incomum": 25, "raro": 15,
-    "epico": 7, "lendario": 2, "mistico": 1,
+    "comum": 40, "incomum": 25, "raro": 15,
+    "epico": 10, "lendario": 8, "mistico": 3,
 }
 LOJA_QUANTIDADE_ITENS = 8
 
@@ -1436,12 +1436,16 @@ def limpar_emojis_para_canvas(texto: str) -> str:
     limpo = re.sub(r"\s{2,}", " ", limpo).strip()
     return limpo
 async def enviar_modlog(guild: discord.Guild, embed: discord.Embed) -> None:
+    """Envia logs de moderação respeitando os controles gerais e individuais."""
     cfg = get_server_cfg(guild.id)
-    if not cfg.get("modlog_enabled", True):
+    if not cfg.get("logs_enabled", cfg.get("modlog_enabled", True)):
         return
-    canal_id = cfg.get("modlog_id")
+    categorias = cfg.get("logs_categories", {})
+    if not categorias.get("moderacao", True):
+        return
+    canal_id = cfg.get("logs_channel_id", cfg.get("modlog_id"))
     if canal_id:
-        canal = guild.get_channel(canal_id)
+        canal = guild.get_channel(int(canal_id))
         if isinstance(canal, discord.TextChannel):
             try:
                 await canal.send(embed=embed)
@@ -2035,18 +2039,34 @@ def gerar_imagem_top5_loritta(
     buf.seek(0)
     return buf
 def _obter_entradas_ordenadas(
-    guild: discord.Guild, modo: str = "xp", escopo: str = "local"
+    guild: Optional[discord.Guild], modo: str = "xp", escopo: str = "local"
 ) -> list[tuple[str, dict]]:
     escopo_norm = (escopo or "local").lower()
     if modo == "aura":
-        # Aura Coin é uma carteira global; local e global exibem o mesmo saldo.
+        # Os saldos de Aura Coin ficam armazenados globalmente, mas o ranking
+        # local deve incluir somente usuários que pertencem ao servidor atual.
         global_econ = dados_bot.get("economy_global", {})
-        ordenado = sorted(
-            global_econ.items(),
+        if escopo_norm == "global":
+            ordenado = sorted(
+                global_econ.items(),
+                key=lambda item: int(item[1].get("aura", 0)),
+                reverse=True,
+            )
+            return ordenado[:MAX_POSICAO_RANKING]
+
+        if guild is None:
+            return []
+
+        ordenado_local = [
+            (uid, info)
+            for uid, info in global_econ.items()
+            if str(uid).isdigit() and guild.get_member(int(uid)) is not None
+        ]
+        ordenado_local.sort(
             key=lambda item: int(item[1].get("aura", 0)),
             reverse=True,
         )
-        return ordenado[:MAX_POSICAO_RANKING]
+        return ordenado_local[:MAX_POSICAO_RANKING]
 
     if escopo_norm == "global":
         totais_xp: dict[str, int] = {}
@@ -2114,7 +2134,7 @@ async def _construir_arquivo_e_legenda_ranking(
     for offset, (uid, info) in enumerate(fatia):
         pos_real = inicio_idx + offset + 1
         uid_int = int(uid) if uid.isdigit() else 0
-        membro = guild.get_member(uid_int) if uid_int else None
+        membro = guild.get_member(uid_int) if (guild is not None and uid_int) else None
         if membro is None and escopo.lower() == "global" and uid_int:
             usuario_global = bot.get_user(uid_int)
             nome = usuario_global.display_name if usuario_global else f"Usuario {uid}"
@@ -2131,7 +2151,7 @@ async def _construir_arquivo_e_legenda_ranking(
         perfil = get_profile_user(uid_int) if uid_int else {}
 
         if modo == "aura":
-            lvl = get_level_user(guild.id, uid_int) if uid_int else {"level": 1}
+            lvl = get_level_user(guild.id, uid_int) if (guild is not None and uid_int) else {"level": 1}
             aura_val = int(info.get("aura", 0))
             aura_fmt = f"{aura_val:,}".replace(",", ".")
             linhas_top5.append(
@@ -2311,13 +2331,13 @@ class LojaView(discord.ui.View):
             style=discord.ButtonStyle.primary,
             emoji="✨",
             disabled=total == 0,
-            row=0,
+            row=1,
         )
         btn_next = discord.ui.Button(
             label=">",
             style=discord.ButtonStyle.secondary,
             disabled=total <= 1 or self.indice >= (total - 1),
-            row=0,
+            row=1,
         )
 
         if total > 0:
@@ -2695,7 +2715,7 @@ class VisualizadorBackgroundView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="<", style=discord.ButtonStyle.secondary, custom_id="bg_view_prev"
+        label="<", style=discord.ButtonStyle.secondary, custom_id="bg_view_prev", row=0
     )
     async def botao_anterior(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -2707,6 +2727,7 @@ class VisualizadorBackgroundView(discord.ui.View):
         style=discord.ButtonStyle.success,
         emoji="✅",
         custom_id="bg_view_escolher",
+        row=1,
     )
     async def botao_escolher(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -2746,7 +2767,7 @@ class VisualizadorBackgroundView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label=">", style=discord.ButtonStyle.secondary, custom_id="bg_view_next"
+        label=">", style=discord.ButtonStyle.secondary, custom_id="bg_view_next", row=0
     )
     async def botao_proximo(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -2772,7 +2793,16 @@ class EventoAssociarView(discord.ui.View):
             if interaction.user.id != self.autor_id:
                 await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True)
                 return
-            await interaction.response.send_modal(self.criar_modal("" if select.values[0] == "sem_evento" else select.values[0]))
+            try:
+                modal = self.criar_modal("" if select.values[0] == "sem_evento" else select.values[0])
+                await interaction.response.send_modal(modal)
+            except Exception as erro:
+                print(f"[TÍTULOS] Erro ao abrir formulário de edição/criação: {erro!r}")
+                if not interaction.response.is_done():
+                    await interaction.response.send_message(
+                        "❌ Não foi possível abrir o formulário. Execute /titulo novamente.",
+                        ephemeral=True,
+                    )
         select.callback = callback
         self.add_item(select)
 
@@ -2859,9 +2889,12 @@ class ModalCriarTema(discord.ui.Modal, title="Criar Novo Tema"):
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
 class ModalEditarTema(discord.ui.Modal, title="Editar Tema Existente"):
-    def __init__(self, evento_id: str = ""):
+    def __init__(self, evento_id: str = "", tema_id: str = ""):
         super().__init__()
+        self.evento_id = evento_id
         self.evento_input.default = evento_id[:40]
+        if tema_id:
+            self.tema_atual_input.default = tema_id[:32]
 
     tema_atual_input = discord.ui.TextInput(
         label="Chave/nome do tema atual",
@@ -2882,7 +2915,7 @@ class ModalEditarTema(discord.ui.Modal, title="Editar Tema Existente"):
         required=False,
     )
     nova_raridade_input = discord.ui.TextInput(
-        label="Nova raridade (comum..secreto (inclui incomum))",
+        label="Nova raridade (vazio = manter)",
         placeholder="Vazio = manter atual",
         max_length=20,
         required=False,
@@ -2948,7 +2981,7 @@ class ModalEditarTema(discord.ui.Modal, title="Editar Tema Existente"):
                 cor_hex=cor_final,
                 raridade=rar_final,
             )
-            evento_novo = self.evento_input.value.strip().lower()
+            evento_novo = self.evento_id
             if evento_novo and evento_novo not in obter_eventos_registrados():
                 raise ValueError("Evento não encontrado na lista de eventos registrados.")
             if evento_novo:
@@ -2969,50 +3002,88 @@ class ModalEditarTema(discord.ui.Modal, title="Editar Tema Existente"):
                 await interaction.followup.send(msg, ephemeral=True)
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
+class SeletorTemaAdminView(discord.ui.View):
+    """Seletor administrativo de temas, com 10 itens por página."""
+    def __init__(self, autor_id: int, acao: str, temas: dict, pagina: int = 0):
+        super().__init__(timeout=180)
+        self.autor_id, self.acao, self.temas = autor_id, acao, temas
+        self.pagina = max(0, int(pagina))
+        self._montar()
+
+    def _montar(self):
+        itens = [(k, v) for k, v in self.temas.items() if isinstance(v, dict)]
+        total_paginas = max(1, (len(itens) + 9) // 10)
+        self.pagina = min(self.pagina, total_paginas - 1)
+        pagina_itens = itens[self.pagina * 10:(self.pagina + 1) * 10]
+        if pagina_itens:
+            opcoes = [discord.SelectOption(label=str(info.get("nome", chave))[:100], value=chave)
+                      for chave, info in pagina_itens]
+            select = discord.ui.Select(placeholder="Selecione um tema", options=opcoes, row=0)
+            async def selecionar(interaction: discord.Interaction):
+                if interaction.user.id != self.autor_id:
+                    await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
+                chave = select.values[0]
+                info = self.temas.get(chave, {})
+                if self.acao == "editar":
+                    await interaction.response.send_message(
+                        "🎉 Selecione o evento associado ao tema (ou loja normal):",
+                        view=EventoAssociarView(self.autor_id, lambda evento: ModalEditarTema(evento, chave)),
+                        ephemeral=True,
+                    )
+                else:
+                    nome = str(info.get("nome", chave))
+                    catalogo = obter_catalogo_temas()
+                    catalogo.pop(chave, None)
+                    dados_bot.get("shop_prices", {}).get("temas", {}).pop(chave, None)
+                    for inv in dados_bot.get("inventories", {}).values():
+                        inv["temas"] = [x for x in inv.get("temas", []) if str(x).lower() != chave]
+                    for perfil in dados_bot.get("profiles", {}).values():
+                        if str(perfil.get("tema", "")).lower() == chave:
+                            perfil["tema"] = "aurora"
+                    salvar_json(ARQUIVO_DADOS, dados_bot)
+                    await interaction.response.edit_message(content=f"🗑️ Tema **{nome}** removido.", view=None)
+            select.callback = selecionar
+            self.add_item(select)
+        anterior = discord.ui.Button(label="Anterior", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina <= 0)
+        proximo = discord.ui.Button(label="Próxima", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina >= total_paginas - 1)
+        async def mudar(interaction: discord.Interaction, delta: int):
+            if interaction.user.id != self.autor_id:
+                await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
+            await interaction.response.edit_message(view=SeletorTemaAdminView(self.autor_id, self.acao, self.temas, self.pagina + delta))
+        anterior.callback = lambda i: mudar(i, -1)
+        proximo.callback = lambda i: mudar(i, 1)
+        self.add_item(anterior); self.add_item(proximo)
+
+
 class MenuTemaView(discord.ui.View):
     def __init__(self, autor_id: int):
         super().__init__(timeout=180)
         self.autor_id = autor_id
 
-    @discord.ui.button(
-        label="Criar Tema",
-        style=discord.ButtonStyle.success,
-        emoji="➕",
-        custom_id="tema_menu_criar",
-    )
-    async def btn_criar_tema(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
+    @discord.ui.button(label="Criar Tema", style=discord.ButtonStyle.success, emoji="➕", custom_id="tema_menu_criar", row=0)
+    async def btn_criar_tema(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not _tem_acesso_comando(interaction.user.id, "tema"):
-            await interaction.response.send_message(
-                "❌ Apenas o dono do bot pode criar temas.", ephemeral=True
-            )
-            return
-        await interaction.response.send_message(
-            "🎉 Selecione o evento ao qual este tema pertencerá:",
-            view=EventoAssociarView(self.autor_id, lambda evento: ModalCriarTema(evento)),
-            ephemeral=True,
-        )
+            await interaction.response.send_message("❌ Apenas o dono do bot pode criar temas.", ephemeral=True); return
+        await interaction.response.send_message("🎉 Selecione o evento ao qual este tema pertencerá:",
+            view=EventoAssociarView(self.autor_id, lambda evento: ModalCriarTema(evento)), ephemeral=True)
 
-    @discord.ui.button(
-        label="Editar Tema",
-        style=discord.ButtonStyle.primary,
-        emoji="✏️",
-        custom_id="tema_menu_editar",
-    )
-    async def btn_editar_tema(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
+    @discord.ui.button(label="Editar Tema", style=discord.ButtonStyle.primary, emoji="✏️", custom_id="tema_menu_editar", row=1)
+    async def btn_editar_tema(self, interaction: discord.Interaction, button: discord.ui.Button):
         if not _tem_acesso_comando(interaction.user.id, "tema"):
-            await interaction.response.send_message(
-                "❌ Apenas o dono do bot pode editar temas.", ephemeral=True
-            )
-            return
-        await interaction.response.send_message(
-            "🎉 Selecione o evento que ficará associado ao tema (ou loja normal):",
-            view=EventoAssociarView(self.autor_id, lambda evento: ModalEditarTema(evento)),
-            ephemeral=True,
-        )
+            await interaction.response.send_message("❌ Apenas o dono do bot pode editar temas.", ephemeral=True); return
+        temas = obter_catalogo_temas()
+        if not temas:
+            await interaction.response.send_message("Não existem temas cadastrados.", ephemeral=True); return
+        await interaction.response.send_message("Selecione o tema que deseja editar (10 por página):", view=SeletorTemaAdminView(self.autor_id, "editar", temas), ephemeral=True)
+
+    @discord.ui.button(label="Remover Tema", style=discord.ButtonStyle.danger, emoji="🗑️", custom_id="tema_menu_remover", row=1)
+    async def btn_remover_tema(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not _tem_acesso_comando(interaction.user.id, "tema"):
+            await interaction.response.send_message("❌ Apenas o dono do bot pode remover temas.", ephemeral=True); return
+        temas = obter_catalogo_temas()
+        if not temas:
+            await interaction.response.send_message("Não existem temas cadastrados.", ephemeral=True); return
+        await interaction.response.send_message("Selecione o tema que deseja remover (10 por página):", view=SeletorTemaAdminView(self.autor_id, "remover", temas), ephemeral=True)
 class ModalCriarTitulo(discord.ui.Modal, title="Criar Título"):
     def __init__(self, evento_id: str = ""):
         super().__init__()
@@ -3099,9 +3170,12 @@ class ModalCriarTitulo(discord.ui.Modal, title="Criar Título"):
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
 class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
-    def __init__(self, evento_id: str = ""):
+    def __init__(self, evento_id: str = "", titulo_id: str = ""):
         super().__init__()
+        self.evento_id = evento_id
         self.evento_input.default = evento_id[:40]
+        if titulo_id:
+            self.titulo_atual_input.default = titulo_id[:36]
 
     titulo_atual_input = discord.ui.TextInput(
         label="Nome exato do título atual",
@@ -3116,7 +3190,7 @@ class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
         required=False,
     )
     nova_raridade_input = discord.ui.TextInput(
-        label="Nova raridade (comum..secreto (inclui incomum))",
+        label="Nova raridade (vazio = manter)",
         placeholder="Vazio = manter atual",
         max_length=20,
         required=False,
@@ -3188,7 +3262,7 @@ class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
                 "descricao": item.get("descricao", ""),
                 **({"evento_id": self.evento_input.value.strip().lower()} if self.evento_input.value.strip() else {}),
             }
-            evento_novo = self.evento_input.value.strip().lower()
+            evento_novo = self.evento_id
             if evento_novo and evento_novo not in obter_eventos_registrados():
                 raise ValueError("Evento não encontrado na lista de eventos registrados.")
             dados_bot.setdefault("shop_prices", {}).setdefault("titulos", {})[
@@ -3208,6 +3282,11 @@ class ModalEditarTitulo(discord.ui.Modal, title="Editar Título"):
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
 class ModalRemoverTitulo(discord.ui.Modal, title="Remover Título"):
+    def __init__(self, titulo_id: str = ""):
+        super().__init__()
+        if titulo_id:
+            self.nome_input.default = titulo_id[:36]
+
     nome_input = discord.ui.TextInput(
         label="Nome do título para remover",
         placeholder="Digite o nome do título",
@@ -3240,6 +3319,40 @@ class ModalRemoverTitulo(discord.ui.Modal, title="Remover Título"):
         await interaction.response.send_message(
             f"🗑️ Título removido: **{exibicao}**", ephemeral=True
         )
+class SeletorTituloAdminView(discord.ui.View):
+    def __init__(self, autor_id: int, acao: str, catalogo: dict, pagina: int = 0):
+        super().__init__(timeout=180)
+        self.autor_id, self.acao, self.catalogo = autor_id, acao, catalogo
+        self.pagina = max(0, int(pagina))
+        itens = [(k, v) for k, v in catalogo.items() if isinstance(v, dict)]
+        self.total_paginas = max(1, (len(itens) + 9) // 10)
+        self.pagina = min(self.pagina, self.total_paginas - 1)
+        pagina_itens = itens[self.pagina * 10:(self.pagina + 1) * 10]
+        if pagina_itens:
+            opcoes = [discord.SelectOption(label=str(v.get("nome", k))[:100], value=k) for k, v in pagina_itens]
+            select = discord.ui.Select(placeholder="Selecione um título", options=opcoes, row=0)
+            async def selecionar(interaction: discord.Interaction):
+                if interaction.user.id != self.autor_id:
+                    await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
+                chave = select.values[0]
+                if self.acao == "editar":
+                    await interaction.response.send_message("🎉 Selecione o evento associado ao título (ou loja normal):",
+                        view=EventoAssociarView(self.autor_id, lambda evento: ModalEditarTitulo(evento, chave)), ephemeral=True)
+                else:
+                    await interaction.response.send_modal(ModalRemoverTitulo(chave))
+            select.callback = selecionar
+            self.add_item(select)
+        anterior = discord.ui.Button(label="Anterior", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina <= 0)
+        proximo = discord.ui.Button(label="Próxima", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina >= self.total_paginas - 1)
+        async def mudar(interaction: discord.Interaction, delta: int):
+            if interaction.user.id != self.autor_id:
+                await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
+            await interaction.response.edit_message(view=SeletorTituloAdminView(self.autor_id, self.acao, self.catalogo, self.pagina + delta))
+        anterior.callback = lambda i: mudar(i, -1)
+        proximo.callback = lambda i: mudar(i, 1)
+        self.add_item(anterior); self.add_item(proximo)
+
+
 class MenuTituloView(discord.ui.View):
     def __init__(self, autor_id: int):
         super().__init__(timeout=180)
@@ -3352,11 +3465,10 @@ class MenuTituloView(discord.ui.View):
                 "❌ Apenas o dono do bot pode editar títulos.", ephemeral=True
             )
             return
-        await interaction.response.send_message(
-            "🎉 Selecione o evento que ficará associado ao título (ou loja normal):",
-            view=EventoAssociarView(self.autor_id, lambda evento: ModalEditarTitulo(evento)),
-            ephemeral=True,
-        )
+        catalogo = dados_bot.get("titulos_catalogo", {})
+        if not catalogo:
+            await interaction.response.send_message("Não existem títulos cadastrados.", ephemeral=True); return
+        await interaction.response.send_message("Selecione o título que deseja editar (10 por página):", view=SeletorTituloAdminView(self.autor_id, "editar", catalogo), ephemeral=True)
 
     @discord.ui.button(
         label="Remover",
@@ -3373,7 +3485,10 @@ class MenuTituloView(discord.ui.View):
                 "❌ Apenas o dono do bot pode remover títulos.", ephemeral=True
             )
             return
-        await interaction.response.send_modal(ModalRemoverTitulo())
+        catalogo = dados_bot.get("titulos_catalogo", {})
+        if not catalogo:
+            await interaction.response.send_message("Não existem títulos cadastrados.", ephemeral=True); return
+        await interaction.response.send_message("Selecione o título que deseja remover (10 por página):", view=SeletorTituloAdminView(self.autor_id, "remover", catalogo), ephemeral=True)
 def montar_embed_menu_titulo(user_id: int) -> discord.Embed:
     catalogo = dados_bot.get("titulos_catalogo", {})
     perfil = get_profile_user(user_id)
@@ -3445,10 +3560,11 @@ class ReactionRoleView(discord.ui.View):
         if opcoes:
             for idx, item in enumerate(opcoes[:5]):
                 btn = discord.ui.Button(
-                    label=item["label"],
+                    label=str(item["label"])[:80],
                     emoji=item.get("emoji") or None,
                     style=discord.ButtonStyle.secondary,
                     custom_id=f"rr_role_{item['role_id']}_{idx}",
+                    row=idx,  # Um botão por linha evita cortes em nomes longos de cargos.
                 )
                 btn.callback = self._criar_callback(item["role_id"], item["label"])
                 self.add_item(btn)
@@ -3596,7 +3712,7 @@ class PainelTicketView(discord.ui.View):
         select_component = self.children[0]
         motivo_escolhido = (
             select_component.values[0]
-            if isinstance(select_component, discord.Select) and select_component.values
+            if isinstance(select_component, discord.ui.Select) and select_component.values
             else "suporte"
         )
         cfg = _garantir_cfg_ticket(guild.id)
@@ -3613,6 +3729,8 @@ class PainelTicketView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        # A criação do canal pode levar alguns segundos; defer evita expirar a interação.
+        await interaction.response.defer(ephemeral=True, thinking=True)
         categoria = guild.get_channel(cfg["categoria_id"])
         cargo_staff = guild.get_role(cfg["cargo_id"])
         label_motivo = motivo_escolhido.capitalize()
@@ -3647,19 +3765,22 @@ class PainelTicketView(discord.ui.View):
             embed=embed,
             view=ControleTicketView(),
         )
-        await interaction.response.send_message(f"✅ Seu ticket foi criado: {canal_ticket.mention}", ephemeral=True)
+        await interaction.followup.send(
+            f"✅ Seu ticket foi criado: {canal_ticket.mention}",
+            ephemeral=True,
+        )
 class ControleTicketView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Assumir Ticket", style=discord.ButtonStyle.primary, emoji="🙋‍♂️", custom_id="ticket_assumir")
+    @discord.ui.button(label="Assumir Ticket", style=discord.ButtonStyle.primary, emoji="🙋‍♂️", custom_id="ticket_assumir", row=0)
     async def assumir(self, interaction: discord.Interaction, button: discord.ui.Button):
         button.disabled = True
         button.label = f"Assumido por {interaction.user.display_name}"
         await interaction.response.edit_message(view=self)
         await interaction.channel.send(f"👮‍♂️ {interaction.user.mention} assumiu este atendimento!")
 
-    @discord.ui.button(label="Fechar Ticket", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="ticket_fechar")
+    @discord.ui.button(label="Fechar Ticket", style=discord.ButtonStyle.danger, emoji="🔒", custom_id="ticket_fechar", row=1)
     async def fechar(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message("🔒 Gerando transcrição e fechando o ticket em 5 segundos...")
         guild = interaction.guild
@@ -3763,7 +3884,12 @@ class ModalTicketVisual(discord.ui.Modal, title="Editar Visual do Painel"):
         sincronizado = await _sincronizar_painel_ticket_se_existir(self.guild, cfg)
         sync_txt = "\n🔄 Painel existente atualizado!" if sincronizado else ""
         resumo = "\n• ".join(alteracoes) if alteracoes else "Nenhuma alteração feita"
-        await interaction.response.send_message(f"✅ Visual salvo:\n• {resumo}{sync_txt}", ephemeral=True)
+        preview = montar_embed_painel_ticket(self.guild, cfg)
+        await interaction.response.send_message(
+            content=f"✅ Visual salvo:\n• {resumo}{sync_txt}\n\n👁️ **Pré-visualização do painel:**",
+            embed=preview,
+            ephemeral=True,
+        )
 class ModalAdicionarOpcaoTicket(discord.ui.Modal, title="Adicionar Opção ao Ticket"):
     nome_input = discord.ui.TextInput(label="Nome da opção", placeholder="Ex: Suporte Técnico", max_length=100, required=True)
     desc_input = discord.ui.TextInput(label="Descrição curta", placeholder="Ex: Ajuda com bugs ou conta", max_length=100, required=False)
@@ -3890,7 +4016,7 @@ class MenuTicketCompletoView(discord.ui.View):
         salvar_json(ARQUIVO_CONFIG, config_tickets)
         await interaction.response.send_message(f"✅ Canal de logs: {select.values[0].mention}", ephemeral=True)
 
-    @discord.ui.button(label="Editar Visual", style=discord.ButtonStyle.secondary, emoji="🎨", row=4)
+    @discord.ui.button(label="Visual", style=discord.ButtonStyle.secondary, emoji="🎨", row=4)
     async def btn_visual(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_modal(ModalTicketVisual(self.guild))
 
@@ -5454,108 +5580,78 @@ class ModalBackgroundEditar(discord.ui.Modal):
             ephemeral=True,
         )
 class BackgroundSelecionarEditar(discord.ui.View):
-    def __init__(self, autor_id, backgrounds):
+    def __init__(self, autor_id, backgrounds, pagina=0):
         super().__init__(timeout=180)
-        self.autor_id = autor_id
+        self.autor_id, self.backgrounds = autor_id, list(backgrounds)
+        self.pagina = max(0, int(pagina))
+        self._montar()
 
+    def _montar(self):
+        total = max(1, (len(self.backgrounds) + 9) // 10)
+        self.pagina = min(self.pagina, total - 1)
         opcoes = []
-
-        for caminho in backgrounds[:25]:
-            nome = os.path.splitext(
-                os.path.basename(caminho)
-            )[0]
-
-            opcoes.append(
-                discord.SelectOption(
-                    label=nome[:100],
-                    value=nome,
-                    description=(
-                        f"Raridade: {obter_raridade_background(nome)}"
-                    ),
-                )
-            )
-
-        select = discord.ui.Select(
-            placeholder="Selecione o background para editar",
-            options=opcoes,
-        )
-
-        select.callback = self.selecionar
-        self.add_item(select)
+        for caminho in self.backgrounds[self.pagina * 10:(self.pagina + 1) * 10]:
+            nome = os.path.splitext(os.path.basename(caminho))[0]
+            opcoes.append(discord.SelectOption(label=nome[:100], value=nome, description=f"Raridade: {obter_raridade_background(nome)}"))
+        if opcoes:
+            select = discord.ui.Select(placeholder="Selecione o background para editar", options=opcoes, row=0)
+            select.callback = self.selecionar
+            self.add_item(select)
+        anterior = discord.ui.Button(label="Anterior", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina <= 0)
+        proximo = discord.ui.Button(label="Próxima", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina >= total - 1)
+        async def mudar(interaction, delta):
+            if interaction.user.id != self.autor_id:
+                await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
+            await interaction.response.edit_message(view=BackgroundSelecionarEditar(self.autor_id, self.backgrounds, self.pagina + delta))
+        anterior.callback = lambda i: mudar(i, -1)
+        proximo.callback = lambda i: mudar(i, 1)
+        self.add_item(anterior); self.add_item(proximo)
 
     async def selecionar(self, interaction):
         if interaction.user.id != self.autor_id:
-            await interaction.response.send_message(
-                "Este menu pertence a outra pessoa.",
-                ephemeral=True,
-            )
-            return
-
+            await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
         nome = interaction.data["values"][0]
         caminho = _buscar_background_admin(nome)
-
         if not caminho:
-            await interaction.response.send_message(
-                "❌ Background não encontrado.",
-                ephemeral=True,
-            )
-            return
+            await interaction.response.send_message("❌ Background não encontrado.", ephemeral=True); return
+        await interaction.response.send_message("🎉 Selecione o evento que ficará associado ao background:",
+            view=EventoAssociarView(self.autor_id, lambda evento: ModalBackgroundEditar(self.autor_id, nome, caminho, evento)), ephemeral=True)
 
-        evento_atual = dados_bot.get("backgrounds_eventos", {}).get(nome.casefold(), "")
-        await interaction.response.send_message(
-            "🎉 Selecione o evento que ficará associado ao background:",
-            view=EventoAssociarView(
-                self.autor_id,
-                lambda evento: ModalBackgroundEditar(self.autor_id, nome, caminho, evento),
-            ),
-            ephemeral=True,
-        )
+
 class BackgroundRemoverView(discord.ui.View):
-    def __init__(self, autor_id, backgrounds):
+    def __init__(self, autor_id, backgrounds, pagina=0):
         super().__init__(timeout=180)
-        self.autor_id = autor_id
+        self.autor_id, self.backgrounds = autor_id, list(backgrounds)
+        self.pagina = max(0, int(pagina))
+        self._montar()
 
+    def _montar(self):
+        total = max(1, (len(self.backgrounds) + 9) // 10)
+        self.pagina = min(self.pagina, total - 1)
         opcoes = []
-
-        for caminho in backgrounds[:25]:
-            nome = os.path.splitext(
-                os.path.basename(caminho)
-            )[0]
-
-            opcoes.append(
-                discord.SelectOption(
-                    label=nome[:100],
-                    value=nome,
-                )
-            )
-
-        select = discord.ui.Select(
-            placeholder="Selecione o background para remover",
-            options=opcoes,
-        )
-
-        select.callback = self.selecionar
-        self.add_item(select)
+        for caminho in self.backgrounds[self.pagina * 10:(self.pagina + 1) * 10]:
+            nome = os.path.splitext(os.path.basename(caminho))[0]
+            opcoes.append(discord.SelectOption(label=nome[:100], value=nome))
+        if opcoes:
+            select = discord.ui.Select(placeholder="Selecione o background para remover", options=opcoes, row=0)
+            select.callback = self.selecionar
+            self.add_item(select)
+        anterior = discord.ui.Button(label="Anterior", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina <= 0)
+        proximo = discord.ui.Button(label="Próxima", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina >= total - 1)
+        async def mudar(interaction, delta):
+            if interaction.user.id != self.autor_id:
+                await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
+            await interaction.response.edit_message(view=BackgroundRemoverView(self.autor_id, self.backgrounds, self.pagina + delta))
+        anterior.callback = lambda i: mudar(i, -1)
+        proximo.callback = lambda i: mudar(i, 1)
+        self.add_item(anterior); self.add_item(proximo)
 
     async def selecionar(self, interaction):
         if interaction.user.id != self.autor_id:
-            await interaction.response.send_message(
-                "Este menu pertence a outra pessoa.",
-                ephemeral=True,
-            )
-            return
-
+            await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
         nome = interaction.data["values"][0]
-
-        await interaction.response.send_message(
-            f"⚠️ Tem certeza que deseja remover **{nome}.png**?\n"
-            "A remoção também retirará o item dos inventários.",
-            view=BackgroundConfirmarRemocao(
-                self.autor_id,
-                nome,
-            ),
-            ephemeral=True,
-        )
+        await interaction.response.send_message(f"⚠️ Tem certeza que deseja remover **{nome}.png**?\nA remoção também retirará o item dos inventários.",
+            view=BackgroundConfirmarRemocao(self.autor_id, nome), ephemeral=True)
 class BackgroundConfirmarRemocao(discord.ui.View):
     def __init__(self, autor_id, nome):
         super().__init__(timeout=60)
@@ -5576,6 +5672,7 @@ class BackgroundConfirmarRemocao(discord.ui.View):
         label="Confirmar remoção",
         style=discord.ButtonStyle.danger,
         emoji="🗑️",
+        row=0,
     )
     async def confirmar(self, interaction, button):
         caminho = _buscar_background_admin(self.nome)
@@ -5610,6 +5707,7 @@ class BackgroundConfirmarRemocao(discord.ui.View):
         label="Cancelar",
         style=discord.ButtonStyle.secondary,
         emoji="✖️",
+        row=1,
     )
     async def cancelar(self, interaction, button):
         for item in self.children:
@@ -5697,6 +5795,7 @@ class MenuBackgroundAdmin(discord.ui.View):
             ephemeral=True,
         )
 class ModalCriarLayout(discord.ui.Modal, title="Criar/editar layout em Python"):
+    # O Discord aceita no máximo 5 campos por modal.
     nome = discord.ui.TextInput(label="Nome do layout", max_length=60, required=True)
     descricao = discord.ui.TextInput(label="Descrição", max_length=180, required=False, default="Layout personalizado em Python")
     codigo_fonte = discord.ui.TextInput(
@@ -5709,20 +5808,17 @@ class ModalCriarLayout(discord.ui.Modal, title="Criar/editar layout em Python"):
     raridade_input = discord.ui.TextInput(
         label="Raridade do layout",
         placeholder="Comum, Incomum, Raro, Épico, Lendário, Místico, Secreto ou Especial",
-        required=True,
-        max_length=20,
-        default="Raro",
+        required=True, max_length=20, default="Raro",
     )
-    evento_input = discord.ui.TextInput(label="Evento (vazio = loja normal)", placeholder="Chave de um evento registrado", required=False, max_length=40)
-
     def __init__(self, editar_id: Optional[str] = None, evento_id: str = ""):
         super().__init__()
         self.editar_id = editar_id
-        self.evento_input.default = evento_id[:40]
+        # O evento é escolhido no menu anterior ao modal.
+        self.evento_id = (evento_id or "").strip().lower()
         if editar_id:
             info = listar_layouts().get(editar_id, {})
-            self.nome.default = str(info.get("nome", editar_id))
-            self.descricao.default = str(info.get("descricao", ""))
+            self.nome.default = str(info.get("nome", editar_id))[:60]
+            self.descricao.default = str(info.get("descricao", ""))[:180]
             self.codigo_fonte.default = str(info.get("codigo_fonte", ""))[:4000]
             self.raridade_input.default = obter_info_raridade(info.get("raridade", "raro"))["nome"]
 
@@ -5733,107 +5829,290 @@ class ModalCriarLayout(discord.ui.Modal, title="Criar/editar layout em Python"):
             if raridade_nova not in RARIDADES_INFO:
                 nomes = ", ".join(info["nome"] for info in RARIDADES_INFO.values())
                 raise ValueError(f"Raridade inválida. Escolha uma destas: {nomes}.")
-            evento_novo = self.evento_input.value.strip().lower()
+            evento_novo = self.evento_id
             if evento_novo and evento_novo not in obter_eventos_registrados():
                 raise ValueError("Evento não encontrado na lista de eventos registrados.")
             chave = _chave_layout(self.nome.value)
-            if self.editar_id and self.editar_id != chave:
-                antigo = os.path.join(PASTA_MODELOS, f"{self.editar_id}.py")
-                if os.path.exists(antigo): os.remove(antigo)
-            salvar_layout_modelo(self.nome.value, self.descricao.value, codigo, raridade_nova)
-            caminho = os.path.join(PASTA_MODELOS, f"{chave}.py")
-            meta = _metadados_layouts_json()
-            meta.setdefault(chave, {})
-            meta[chave].update({
-                "nome": self.nome.value[:60],
-                "descricao": (self.descricao.value or "Layout personalizado em Python")[:180],
+            if not chave or chave == LAYOUT_PADRAO_CHAVE:
+                raise ValueError("Escolha um nome válido diferente de 'padrao'.")
+            if not self.editar_id and chave in listar_layouts():
+                raise ValueError("Já existe um layout com esse nome.")
+            dados_base = {
+                "chave": chave,
+                "nome": self.nome.value.strip()[:60],
+                "descricao": (self.descricao.value or "Layout personalizado em Python").strip()[:180],
+                "codigo": codigo,
                 "raridade": raridade_nova,
-            })
-            salvar_json(ARQUIVO_DADOS, dados_bot)
-            if evento_novo:
-                dados_bot.setdefault("layouts_catalogo", {}).setdefault(chave, {})["evento_id"] = evento_novo
-            else:
-                dados_bot.setdefault("layouts_catalogo", {}).setdefault(chave, {}).pop("evento_id", None)
-            salvar_json(ARQUIVO_DADOS, dados_bot)
+                "evento": evento_novo,
+                "editar_id": self.editar_id,
+            }
+            preco_atual = 600
+            if self.editar_id:
+                preco_atual = dados_bot.get("shop_prices", {}).get("layouts", {}).get(
+                    self.editar_id, preco_padrao_raridade(raridade_nova)
+                )
             await interaction.response.send_message(
-                f"✅ Layout **{self.nome.value}** salvo como código-fonte em `{caminho}`.\n"
-                f"Raridade: {obter_info_raridade(raridade_nova)['icone']} **{obter_info_raridade(raridade_nova)['nome']}**\n"
-                f"Preço padrão: **{preco_padrao_raridade(raridade_nova):,} Aura Coin**. Você pode personalizar com `/loja-config tipo:Layout item:{chave} preco:...`.",
+                "🪙 **Defina o preço do layout em Aura Coin** para continuar com a pré-visualização.",
+                view=DefinirPrecoLayoutView(interaction.user.id, dados_base, preco_atual),
                 ephemeral=True,
             )
         except Exception as erro:
-            await interaction.response.send_message(f"❌ Não foi possível salvar o layout: {erro}", ephemeral=True)
+            await interaction.response.send_message(
+                f"❌ Não foi possível preparar o layout: {erro}", ephemeral=True
+            )
+
+
+class DefinirPrecoLayoutView(discord.ui.View):
+    def __init__(self, autor_id: int, dados_base: dict, preco_padrao: int = 600):
+        super().__init__(timeout=180)
+        self.autor_id = autor_id
+        self.dados_base = dados_base
+        self.preco_padrao = int(preco_padrao)
+
+    @discord.ui.button(label="Definir preço", style=discord.ButtonStyle.primary, emoji="🪙", row=0)
+    async def definir_preco(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id or not _tem_acesso_comando(interaction.user.id, "criar-layout"):
+            await interaction.response.send_message("Somente quem iniciou esta operação pode continuar.", ephemeral=True)
+            return
+        await interaction.response.send_modal(ModalPrecoLayout(self.dados_base, self.preco_padrao))
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.danger, emoji="✖️", row=1)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True)
+            return
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content="❎ Operação cancelada. Nenhuma alteração foi salva.", view=self)
+
+
+class ModalPrecoLayout(discord.ui.Modal, title="Preço do layout"):
+    preco_input = discord.ui.TextInput(label="Preço em Aura Coin", placeholder="Ex: 1500", required=True, max_length=12, default="600")
+
+    def __init__(self, dados_base: dict, preco_padrao: int = 600):
+        super().__init__()
+        self.dados_base = dados_base
+        self.preco_input.default = str(preco_padrao)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        try:
+            try:
+                preco = int(self.preco_input.value.strip().replace(".", "").replace(",", ""))
+            except ValueError:
+                raise ValueError("O preço deve ser um número inteiro de Aura Coin.")
+            if preco < 0 or preco > 2_000_000_000:
+                raise ValueError("O preço deve estar entre 0 e 2.000.000.000 Aura Coin.")
+            if interaction.guild is None:
+                raise ValueError("Este comando precisa ser usado em um servidor.")
+
+            d = dict(self.dados_base)
+            d["preco"] = preco
+            membro = interaction.guild.get_member(interaction.user.id) or await interaction.guild.fetch_member(interaction.user.id)
+            nivel = get_level_user(interaction.guild.id, membro.id)
+            econ = get_econ_user(interaction.guild.id, membro.id)
+            ranking = sorted(dados_bot.get("levels", {}).get(str(interaction.guild.id), {}).items(), key=lambda item: (item[1].get("level", 1), item[1].get("xp", 0)), reverse=True)
+            posicao = next((i + 1 for i, (uid, _) in enumerate(ranking) if uid == str(membro.id)), 1)
+            perfil_preview = dict(get_profile_user(membro.id))
+            perfil_preview["layout"] = d["chave"]
+            avatar = await obter_avatar_bytes(membro, 512)
+            imagem = gerar_imagem_perfil_hd(membro, posicao, nivel.get("level", 1), nivel.get("xp", 0), xp_para_proximo_nivel(nivel.get("level", 1)), econ.get("aura", 0), perfil_preview, avatar)
+            embed = discord.Embed(
+                title="👁️ Pré-visualização do layout",
+                description=(
+                    f"**Nome:** {d['nome']}\n"
+                    f"**Raridade:** {obter_info_raridade(d['raridade'])['nome']}\n"
+                    f"**Preço:** {preco:,} Aura Coin\n\n"
+                    "Confira como ficará no perfil. O layout só será cadastrado na loja após clicar em **Confirmar criação**."
+                ).replace(",", "."),
+                color=discord.Color.blurple(),
+            )
+            await interaction.response.send_message(
+                embed=embed,
+                file=discord.File(imagem, filename="layout-pendente.png"),
+                view=ConfirmarLayoutView(interaction.user.id, d),
+                ephemeral=True,
+            )
+        except Exception as erro:
+            msg = f"❌ Não foi possível preparar a prévia do layout: {erro}"
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+
+
+class ConfirmarLayoutView(discord.ui.View):
+    def __init__(self, autor_id: int, dados: dict):
+        super().__init__(timeout=180)
+        self.autor_id = autor_id
+        self.dados = dados
+        self.finalizado = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.autor_id or not _tem_acesso_comando(interaction.user.id, "criar-layout"):
+            await interaction.response.send_message("Somente quem iniciou esta criação pode confirmar ou cancelar.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(label="Confirmar criação", style=discord.ButtonStyle.success, emoji="✅", row=0)
+    async def confirmar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self.finalizado:
+            await interaction.response.send_message("Esta operação já foi finalizada.", ephemeral=True)
+            return
+        d = self.dados
+        chave, antigo = d["chave"], d.get("editar_id")
+        try:
+            if not antigo and chave in listar_layouts():
+                raise ValueError("Já existe um layout com esse nome.")
+            if antigo and antigo != chave:
+                caminho_antigo = os.path.join(PASTA_MODELOS, f"{antigo}.py")
+                if os.path.exists(caminho_antigo):
+                    os.remove(caminho_antigo)
+                dados_bot.get("layouts_catalogo", {}).pop(antigo, None)
+                dados_bot.get("shop_prices", {}).get("layouts", {}).pop(antigo, None)
+            salvar_layout_modelo(d["nome"], d["descricao"], d["codigo"], d["raridade"])
+            meta = _metadados_layouts_json()
+            meta.setdefault(chave, {}).update({
+                "nome": d["nome"], "descricao": d["descricao"], "raridade": d["raridade"],
+            })
+            if d["evento"]:
+                meta[chave]["evento_id"] = d["evento"]
+            else:
+                meta[chave].pop("evento_id", None)
+            dados_bot.setdefault("shop_prices", {}).setdefault("layouts", {})[chave] = d["preco"]
+            salvar_json(ARQUIVO_DADOS, dados_bot)
+            self.finalizado = True
+            for item in self.children:
+                item.disabled = True
+            await interaction.response.edit_message(
+                content=f"✅ Layout **{d['nome']}** {'atualizado' if antigo else 'criado'} e cadastrado na loja por **{d['preco']:,} Aura Coin**.".replace(",", "."),
+                embed=None, attachments=[], view=self,
+            )
+        except Exception as erro:
+            await interaction.response.send_message(f"❌ Não foi possível confirmar o layout: {erro}", ephemeral=True)
+
+    @discord.ui.button(label="Cancelar criação", style=discord.ButtonStyle.danger, emoji="✖️", row=1)
+    async def cancelar(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.finalizado = True
+        for item in self.children:
+            item.disabled = True
+        await interaction.response.edit_message(content="❎ Operação cancelada. Nenhuma alteração foi salva na loja.", embed=None, attachments=[], view=self)
 
 
 class MenuCriarLayout(discord.ui.View):
     def __init__(self, autor_id: int):
         super().__init__(timeout=180)
         self.autor_id = autor_id
-        opcoes = [discord.SelectOption(label="Criar layout", value="criar", emoji="➕"), discord.SelectOption(label="Editar layout", value="editar", emoji="📝"), discord.SelectOption(label="Pré-visualizar layout", value="preview", emoji="👁️"), discord.SelectOption(label="Remover layout", value="remover", emoji="🗑️")]
+        opcoes = [
+            discord.SelectOption(label="Criar layout", value="criar", emoji="➕"),
+            discord.SelectOption(label="Editar layout", value="editar", emoji="📝"),
+            discord.SelectOption(label="Pré-visualizar layout", value="preview", emoji="👁️"),
+            discord.SelectOption(label="Remover layout", value="remover", emoji="🗑️"),
+        ]
         select = discord.ui.Select(placeholder="Escolha uma ação", options=opcoes)
+
         async def callback(interaction: discord.Interaction):
             if interaction.user.id != self.autor_id or not _tem_acesso_comando(interaction.user.id, "criar-layout"):
-                await interaction.response.send_message("Apenas o dono do bot pode usar este menu.", ephemeral=True); return
+                await interaction.response.send_message("Apenas o dono do bot pode usar este menu.", ephemeral=True)
+                return
             acao = select.values[0]
             layouts = listar_layouts()
             if acao == "criar":
                 await interaction.response.send_message(
-                    "🎉 Selecione o evento associado ao layout:",
-                    view=EventoAssociarView(self.autor_id, lambda evento: ModalCriarLayout(evento_id=evento)),
+                    "🎉 **Selecione o evento associado ao novo layout:**",
+                    view=EventoAssociarView(
+                        self.autor_id,
+                        lambda evento: ModalCriarLayout(evento_id=evento),
+                    ),
                     ephemeral=True,
-                ); return
+                )
+                return
             if not layouts:
-                await interaction.response.send_message("Não existem layouts na pasta modelos.", ephemeral=True); return
-            op = [discord.SelectOption(label=str(v.get("nome", k))[:100], value=k) for k, v in list(layouts.items())[:25]]
-            escolha = discord.ui.Select(placeholder="Selecione o layout", options=op)
-            async def escolher(inter: discord.Interaction):
-                if acao == "editar":
-                    chave_editar = escolha.values[0]
-                    await inter.response.send_message(
-                        "🎉 Selecione o evento que ficará associado ao layout:",
-                        view=EventoAssociarView(
-                            self.autor_id,
-                            lambda evento: ModalCriarLayout(chave_editar, evento),
-                        ),
-                        ephemeral=True,
-                    ); return
-                chave = escolha.values[0]
-                if acao == "preview":
-                    await inter.response.defer(ephemeral=True, thinking=True)
-                    try:
-                        membro = inter.guild.get_member(inter.user.id) or await inter.guild.fetch_member(inter.user.id)
-                        nivel = get_level_user(inter.guild.id, membro.id)
-                        econ = get_econ_user(inter.guild.id, membro.id)
-                        ranking = sorted(dados_bot.get("levels", {}).get(str(inter.guild.id), {}).items(), key=lambda item: (item[1].get("level", 1), item[1].get("xp", 0)), reverse=True)
-                        posicao = next((i + 1 for i, (uid, _) in enumerate(ranking) if uid == str(membro.id)), 1)
-                        perfil_preview = dict(get_profile_user(membro.id))
-                        perfil_preview["layout"] = chave
-                        avatar = await obter_avatar_bytes(membro, 512)
-                        imagem = gerar_imagem_perfil_hd(membro, posicao, nivel.get("level", 1), nivel.get("xp", 0), xp_para_proximo_nivel(nivel.get("level", 1)), econ.get("aura", 0), perfil_preview, avatar)
-                        await inter.followup.send(content=f"👁️ Prévia do layout **{layouts[chave].get('nome', chave)}** (sem equipar).", file=discord.File(imagem, filename="layout-preview.png"), ephemeral=True)
-                    except Exception as erro:
-                        await inter.followup.send(f"Não consegui gerar a prévia: {erro}", ephemeral=True)
-                    return
-                for ext_rem in (".py", ".json", ".png"):
-                    caminho = os.path.join(PASTA_MODELOS, f"{chave}{ext_rem}")
-                    try:
-                        if os.path.exists(caminho):
-                            os.remove(caminho)
-                    except OSError:
-                        pass
-                dados_bot.get("layouts_catalogo", {}).pop(chave, None)
-                for uid, inv in dados_bot.get("inventories", {}).items():
-                    if chave in inv.get("layouts", []): inv["layouts"].remove(chave)
-                for perfil in dados_bot.get("profiles", {}).values():
-                    if perfil.get("layout") == chave: perfil["layout"] = "padrao"
-                dados_bot.get("shop_prices", {}).get("layouts", {}).pop(chave, None)
-                salvar_json(ARQUIVO_DADOS, dados_bot)
-                await inter.response.send_message(f"🗑️ Layout `{chave}` removido.", ephemeral=True)
-            escolha.callback = escolher
-            view = discord.ui.View(timeout=120); view.add_item(escolha)
-            await interaction.response.send_message("Selecione o modelo:", view=view, ephemeral=True)
+                await interaction.response.send_message("Não existem layouts na pasta modelos.", ephemeral=True)
+                return
+            await interaction.response.send_message(
+                "Para localizar um layout, use o seletor paginado (10 por página).",
+                view=SeletorLayoutAdminView(self.autor_id, acao, layouts),
+                ephemeral=True,
+            )
         select.callback = callback
         self.add_item(select)
+
+
+class SeletorLayoutAdminView(discord.ui.View):
+    def __init__(self, autor_id: int, acao: str, layouts: dict, pagina: int = 0):
+        super().__init__(timeout=180)
+        self.autor_id, self.acao, self.layouts = autor_id, acao, layouts
+        self.pagina = pagina
+        self._montar()
+
+    def _montar(self):
+        itens = list(self.layouts.items())
+        paginas = max(1, (len(itens) + 9) // 10)
+        self.pagina = max(0, min(self.pagina, paginas - 1))
+        opcoes = [
+            discord.SelectOption(label=str(info.get("nome", chave))[:100], value=chave)
+            for chave, info in itens[self.pagina * 10:(self.pagina + 1) * 10]
+        ]
+        if opcoes:
+            select = discord.ui.Select(placeholder="Selecione um layout", options=opcoes)
+            async def escolher(interaction: discord.Interaction):
+                if interaction.user.id != self.autor_id:
+                    await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True)
+                    return
+                chave = select.values[0]
+                if self.acao == "editar":
+                    evento_atual = _metadados_layouts_json().get(chave, {}).get("evento_id", "")
+                    await interaction.response.send_message(
+                        "🎉 **Selecione o evento associado ao layout:**",
+                        view=EventoAssociarView(
+                            self.autor_id,
+                            lambda evento: ModalCriarLayout(editar_id=chave, evento_id=evento),
+                        ),
+                        ephemeral=True,
+                    )
+                elif self.acao == "preview":
+                    await interaction.response.defer(ephemeral=True, thinking=True)
+                    try:
+                        membro = interaction.guild.get_member(interaction.user.id) or await interaction.guild.fetch_member(interaction.user.id)
+                        nivel = get_level_user(interaction.guild.id, membro.id)
+                        econ = get_econ_user(interaction.guild.id, membro.id)
+                        ranking = sorted(dados_bot.get("levels", {}).get(str(interaction.guild.id), {}).items(), key=lambda item: (item[1].get("level", 1), item[1].get("xp", 0)), reverse=True)
+                        posicao = next((i + 1 for i, (uid, _) in enumerate(ranking) if uid == str(membro.id)), 1)
+                        perfil_preview = dict(get_profile_user(membro.id)); perfil_preview["layout"] = chave
+                        avatar = await obter_avatar_bytes(membro, 512)
+                        imagem = gerar_imagem_perfil_hd(membro, posicao, nivel.get("level", 1), nivel.get("xp", 0), xp_para_proximo_nivel(nivel.get("level", 1)), econ.get("aura", 0), perfil_preview, avatar)
+                        await interaction.followup.send(content=f"👁️ Prévia do layout **{self.layouts[chave].get('nome', chave)}** (sem equipar).", file=discord.File(imagem, filename="layout-preview.png"), ephemeral=True)
+                    except Exception as erro:
+                        await interaction.followup.send(f"Não consegui gerar a prévia: {erro}", ephemeral=True)
+                else:
+                    for ext in (".py", ".json", ".png"):
+                        caminho = os.path.join(PASTA_MODELOS, f"{chave}{ext}")
+                        if os.path.exists(caminho):
+                            os.remove(caminho)
+                    dados_bot.get("layouts_catalogo", {}).pop(chave, None)
+                    for inv in dados_bot.get("inventories", {}).values():
+                        if chave in inv.get("layouts", []):
+                            inv["layouts"].remove(chave)
+                    for perfil in dados_bot.get("profiles", {}).values():
+                        if perfil.get("layout") == chave:
+                            perfil["layout"] = "padrao"
+                    dados_bot.get("shop_prices", {}).get("layouts", {}).pop(chave, None)
+                    salvar_json(ARQUIVO_DADOS, dados_bot)
+                    await interaction.response.send_message(f"🗑️ Layout **{self.layouts[chave].get('nome', chave)}** removido.", ephemeral=True)
+            select.callback = escolher
+            self.add_item(select)
+        anterior = discord.ui.Button(label="Anterior", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina <= 0)
+        proximo = discord.ui.Button(label="Próxima", style=discord.ButtonStyle.secondary, row=1, disabled=self.pagina >= paginas - 1)
+        async def mudar(interaction: discord.Interaction, delta: int):
+            if interaction.user.id != self.autor_id:
+                await interaction.response.send_message("Este menu pertence a outra pessoa.", ephemeral=True); return
+            nova = SeletorLayoutAdminView(self.autor_id, self.acao, self.layouts, self.pagina + delta)
+            await interaction.response.edit_message(view=nova)
+        anterior.callback = lambda i: mudar(i, -1)
+        proximo.callback = lambda i: mudar(i, 1)
+        self.add_item(anterior); self.add_item(proximo)
+
+
 class DropAuraView(discord.ui.View):
     def __init__(self, valor: int, vencedores: int):
         super().__init__(timeout=3600)

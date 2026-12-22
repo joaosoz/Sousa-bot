@@ -4,7 +4,7 @@ import datetime
 import math
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 import bot.sistemas.core as _core
 globals().update({k: v for k, v in vars(_core).items() if not k.startswith("__")})
 
@@ -76,6 +76,180 @@ async def slash_reservas(interaction: discord.Interaction):
         f"**Compras que contribuíram:** {int(reserva.get('compras', 0))}",
         ephemeral=True,
     )
+
+
+
+
+class DepositarReservasModal(discord.ui.Modal, title="Depositar nas reservas"):
+    valor = discord.ui.TextInput(label="Quantidade de Aura Coins", placeholder="Ex.: 1000", max_length=15)
+    async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            return await interaction.response.send_message("Use em um servidor.", ephemeral=True)
+        try:
+            quantia = int(str(self.valor.value).replace(".", "").replace(",", ""))
+        except ValueError:
+            return await interaction.response.send_message("Informe um valor inteiro válido.", ephemeral=True)
+        if quantia <= 0:
+            return await interaction.response.send_message("O depósito precisa ser maior que zero.", ephemeral=True)
+        carteira = get_econ_user(interaction.guild.id, interaction.user.id)
+        if int(carteira.get("aura", 0)) < quantia:
+            return await interaction.response.send_message("Saldo insuficiente.", ephemeral=True)
+        carteira["aura"] -= quantia
+        reserva = obter_reserva_guild(interaction.guild.id)
+        reserva["saldo"] = int(reserva.get("saldo", 0)) + quantia
+        reserva["total_arrecadado"] = int(reserva.get("total_arrecadado", 0)) + quantia
+        salvar_json(ARQUIVO_DADOS, dados_bot)
+        registrar_transacao(interaction.user.id, "deposito_reservas", quantia, "saida", f"Depósito nas reservas de {interaction.guild.name}", interaction.guild.id)
+        await interaction.response.send_message(f"🏦 Depósito de **{_fmt(quantia)} Aura Coins** realizado. Reservas: **{_fmt(reserva['saldo'])}**.", ephemeral=True)
+
+
+@bot.tree.command(name="depositar-reservas", description="Deposita Aura Coins nas reservas deste servidor")
+@app_commands.describe(valor="Quantidade de Aura Coins a depositar")
+async def slash_depositar_reservas(interaction: discord.Interaction, valor: app_commands.Range[int, 1, 10**12]):
+    if not interaction.guild:
+        return await interaction.response.send_message("Use em um servidor.", ephemeral=True)
+    carteira = get_econ_user(interaction.guild.id, interaction.user.id)
+    if int(carteira.get("aura", 0)) < valor:
+        return await interaction.response.send_message("Saldo insuficiente.", ephemeral=True)
+    carteira["aura"] -= valor
+    reserva = obter_reserva_guild(interaction.guild.id)
+    reserva["saldo"] = int(reserva.get("saldo", 0)) + valor
+    reserva["total_arrecadado"] = int(reserva.get("total_arrecadado", 0)) + valor
+    salvar_json(ARQUIVO_DADOS, dados_bot)
+    registrar_transacao(interaction.user.id, "deposito_reservas", valor, "saida", f"Depósito nas reservas de {interaction.guild.name}", interaction.guild.id)
+    await interaction.response.send_message(f"🏦 **{_fmt(valor)} Aura Coins** depositadas nas reservas. Saldo atual: **{_fmt(reserva['saldo'])}**.", ephemeral=True)
+
+
+class SalarioValorModal(discord.ui.Modal, title="Cadastrar salário por cargo"):
+    cargo_id = discord.ui.TextInput(label="ID do cargo", placeholder="ID numérico do cargo", max_length=25)
+    valor = discord.ui.TextInput(label="Salário em Aura Coins", placeholder="Ex.: 500", max_length=15)
+    def __init__(self, view): super().__init__(); self.painel = view
+    async def on_submit(self, interaction: discord.Interaction):
+        if interaction.user.id != self.painel.autor_id: return await interaction.response.send_message("Painel de outro administrador.", ephemeral=True)
+        try:
+            rid=int(str(self.cargo_id.value).strip()); quantia=int(str(self.valor.value).replace(".","").replace(",",""))
+        except ValueError: return await interaction.response.send_message("ID e valor precisam ser números inteiros.", ephemeral=True)
+        cargo=interaction.guild.get_role(rid) if interaction.guild else None
+        if not cargo or not 100 <= quantia <= 5000:
+            return await interaction.response.send_message("❌ O salário deve ficar entre **100 e 5.000 Aura Coins** e o cargo precisa existir.", ephemeral=True)
+        cfg=obter_reserva_guild(interaction.guild.id)
+        salarios=cfg.setdefault("salarios", {})
+        salarios[str(rid)]={"valor":quantia,"cargo_nome":cargo.name}
+        salvar_json(ARQUIVO_DADOS,dados_bot)
+        await interaction.response.send_message(f"✅ Salário de **{_fmt(quantia)}** configurado para **{cargo.name}**.",ephemeral=True)
+
+
+class RemoverSalarioModal(discord.ui.Modal, title="Remover salário de cargo"):
+    cargo_id = discord.ui.TextInput(label="ID do cargo", placeholder="ID numérico do cargo", max_length=25)
+    async def on_submit(self, interaction):
+        try: rid=str(int(str(self.cargo_id.value).strip()))
+        except ValueError: return await interaction.response.send_message("Informe um ID válido.",ephemeral=True)
+        cfg=obter_reserva_guild(interaction.guild.id); removido=cfg.setdefault("salarios",{}).pop(rid,None)
+        salvar_json(ARQUIVO_DADOS,dados_bot)
+        await interaction.response.send_message("✅ Salário removido." if removido else "Não havia salário cadastrado para esse cargo.",ephemeral=True)
+
+
+class PeriodoSalarioModal(discord.ui.Modal, title="Período do pagamento automático"):
+    dias = discord.ui.TextInput(label="Intervalo em dias", placeholder="Ex.: 30", max_length=3)
+    def __init__(self, view): super().__init__(); self.painel=view
+    async def on_submit(self, interaction):
+        try: dias=int(str(self.dias.value))
+        except ValueError: return await interaction.response.send_message("Informe um número inteiro.",ephemeral=True)
+        if not 1 <= dias <= 365: return await interaction.response.send_message("O período deve ficar entre 1 e 365 dias.",ephemeral=True)
+        cfg=obter_reserva_guild(interaction.guild.id); cfg["salario_periodo_dias"]=dias; cfg["salario_proximo_pagamento"]=0
+        salvar_json(ARQUIVO_DADOS,dados_bot)
+        await interaction.response.send_message(f"✅ Pagamento automático configurado a cada **{dias} dia(s)**. A primeira execução ocorrerá na próxima verificação.",ephemeral=True)
+
+
+class PainelSalarios(discord.ui.View):
+    def __init__(self, autor_id):
+        super().__init__(timeout=300); self.autor_id=autor_id
+    async def interaction_check(self, interaction):
+        if interaction.user.id != self.autor_id:
+            await interaction.response.send_message("Somente quem abriu o painel pode usá-lo.",ephemeral=True); return False
+        if not interaction.user.guild_permissions.administrator:
+            await interaction.response.send_message("Apenas administradores.",ephemeral=True); return False
+        return True
+    @discord.ui.button(label="Configurar cargo",style=discord.ButtonStyle.primary,emoji="➕")
+    async def configurar(self, interaction, button):
+        await interaction.response.send_modal(SalarioValorModal(self))
+    @discord.ui.button(label="Remover cargo",style=discord.ButtonStyle.danger,emoji="➖")
+    async def remover(self, interaction, button):
+        await interaction.response.send_modal(RemoverSalarioModal())
+    @discord.ui.button(label="Modo automático",style=discord.ButtonStyle.success,emoji="🔁")
+    async def automatico(self, interaction, button):
+        cfg=obter_reserva_guild(interaction.guild.id); cfg["salario_modo"]="automatico"; cfg.setdefault("salario_periodo_dias",30); salvar_json(ARQUIVO_DADOS,dados_bot)
+        await interaction.response.send_message("✅ Modo automático ativado. Período padrão: 30 dias (pode ser ajustado no arquivo de dados).",ephemeral=True)
+    @discord.ui.button(label="Definir período",style=discord.ButtonStyle.secondary,emoji="🗓️")
+    async def periodo(self, interaction, button):
+        await interaction.response.send_modal(PeriodoSalarioModal(self))
+    @discord.ui.button(label="Modo manual",style=discord.ButtonStyle.secondary,emoji="🖐️")
+    async def manual(self, interaction, button):
+        cfg=obter_reserva_guild(interaction.guild.id); cfg["salario_modo"]="manual"; salvar_json(ARQUIVO_DADOS,dados_bot)
+        await interaction.response.send_message("✅ Modo manual ativado.",ephemeral=True)
+    @discord.ui.button(label="Pagar salários",style=discord.ButtonStyle.danger,emoji="💸")
+    async def pagar(self, interaction, button):
+        await _pagar_salarios(interaction)
+
+
+async def _pagar_salarios(interaction):
+    guild=interaction.guild
+    cfg=obter_reserva_guild(guild.id)
+    # Pagamentos manuais têm intervalo mínimo fixo de 3 dias por servidor.
+    agora = datetime.datetime.now(datetime.timezone.utc).timestamp()
+    ultimo_pagamento = float(cfg.get("salario_ultimo_pagamento_manual", 0) or 0)
+    intervalo_minimo = 3 * 86400
+    restante = intervalo_minimo - (agora - ultimo_pagamento)
+    if ultimo_pagamento and restante > 0:
+        horas = int(restante // 3600)
+        dias, horas = divmod(horas, 24)
+        return await interaction.response.send_message(
+            f"⏳ O próximo pagamento manual só poderá ser feito em **{dias} dia(s) e {horas} hora(s)**. O intervalo mínimo é de 3 dias.",
+            ephemeral=True,
+        )
+    salarios=cfg.get("salarios",{})
+    folha=0; beneficiarios=[]
+    for cargo_id, item in salarios.items():
+        cargo=guild.get_role(int(cargo_id))
+        if not cargo: continue
+        membros=[m for m in guild.members if not m.bot and cargo in m.roles]
+        valor=int(item.get("valor",0)); folha += len(membros)*valor
+        beneficiarios.extend((m,valor,cargo.name) for m in membros)
+    reserva=int(cfg.get("saldo",0))
+    indice=(reserva/folha) if folha else float("inf")
+    if not beneficiarios:
+        return await interaction.response.send_message("Não há membros elegíveis nos cargos configurados.",ephemeral=True)
+    if indice < 2.5:
+        await interaction.response.send_message(f"⛔ Pagamento bloqueado. Índice das reservas: **{indice:.2f}**; mínimo: **2,50**. Folha: {_fmt(folha)}; reservas: {_fmt(reserva)}.",ephemeral=True)
+        for membro,valor,cargo_nome in beneficiarios:
+            try: await membro.send(f"⚠️ Seu salário de **{_fmt(valor)} Aura Coins** ({cargo_nome}) em **{guild.name}** foi bloqueado por insuficiência das reservas.")
+            except discord.Forbidden: pass
+        return
+    if reserva < folha:
+        return await interaction.response.send_message("Reservas insuficientes.",ephemeral=True)
+    cfg["saldo"]=reserva-folha
+    cfg["salario_ultimo_pagamento_manual"] = agora
+    salvar_json(ARQUIVO_DADOS,dados_bot)
+    falhas=0
+    for membro,valor,cargo_nome in beneficiarios:
+        carteira=get_econ_user(guild.id,membro.id); carteira["aura"]=int(carteira.get("aura",0))+valor
+        registrar_transacao(membro.id,"salario",valor,"entrada",f"Salário {cargo_nome} em {guild.name}",guild.id)
+        try: await membro.send(f"💰 Salário recebido! Você recebeu **{_fmt(valor)} Aura Coins** pelo cargo **{cargo_nome}** em **{guild.name}**.")
+        except discord.Forbidden: falhas+=1
+    salvar_json(ARQUIVO_DADOS,dados_bot)
+    await interaction.response.send_message(f"✅ Folha paga: **{_fmt(folha)} Aura Coins** para **{len(beneficiarios)}** pagamento(s). Índice: **{indice:.2f}**. DMs não entregues: {falhas}.",ephemeral=True)
+
+
+@bot.tree.command(name="salario", description="Abre o painel administrativo de salários")
+async def slash_salario(interaction: discord.Interaction):
+    if not interaction.guild or not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("❌ Apenas administradores podem gerenciar salários.",ephemeral=True)
+    cfg=obter_reserva_guild(interaction.guild.id)
+    salarios=cfg.get("salarios",{})
+    embed=discord.Embed(title="💼 Gerenciamento de salários",description=f"Reservas: **{_fmt(cfg.get('saldo',0))} Aura Coins**\nCargos configurados: **{len(salarios)}**\nModo: **{cfg.get('salario_modo','manual')}**",color=discord.Color.gold())
+    for rid,item in salarios.items():
+        cargo=interaction.guild.get_role(int(rid)); embed.add_field(name=cargo.name if cargo else item.get("cargo_nome","Cargo removido"),value=f"{_fmt(item.get('valor',0))} Aura Coins por membro",inline=False)
+    await interaction.response.send_message(embed=embed,view=PainelSalarios(interaction.user.id),ephemeral=True)
 
 
 class PaginadorServidoresTaxa(discord.ui.View):
@@ -450,3 +624,59 @@ def registrar_uso_cupom(user_id: int, cupom_nome: str):
         if str(user_id) not in [str(x) for x in utilizados]:
             utilizados.append(str(user_id))
         salvar_json(ARQUIVO_DADOS, dados_bot)
+
+
+async def _pagamento_automatico_guild(guild):
+    cfg=obter_reserva_guild(guild.id)
+    if cfg.get("salario_modo") != "automatico":
+        return
+    agora=datetime.datetime.now(datetime.timezone.utc).timestamp()
+    periodo=max(1,int(cfg.get("salario_periodo_dias",30)))
+    proximo=float(cfg.get("salario_proximo_pagamento",0) or 0)
+    if proximo and agora < proximo:
+        return
+    salarios=cfg.get("salarios",{}); beneficiarios=[]; folha=0
+    for rid,item in salarios.items():
+        cargo=guild.get_role(int(rid))
+        if not cargo: continue
+        membros=[m for m in guild.members if not m.bot and cargo in m.roles]
+        valor=max(0,int(item.get("valor",0)))
+        folha += len(membros)*valor
+        beneficiarios.extend((m,valor,cargo.name) for m in membros)
+    if not beneficiarios:
+        cfg["salario_proximo_pagamento"]=agora+periodo*86400
+        salvar_json(ARQUIVO_DADOS,dados_bot); return
+    indice=int(cfg.get("saldo",0))/folha if folha else float("inf")
+    if indice < 2.5:
+        for membro,valor,nome in beneficiarios:
+            try: await membro.send(f"⚠️ O pagamento automático do salário de {nome} em {guild.name} foi bloqueado: reservas abaixo do índice mínimo 2,50.")
+            except discord.Forbidden: pass
+    else:
+        cfg["saldo"]=int(cfg.get("saldo",0))-folha
+        for membro,valor,nome in beneficiarios:
+            carteira=get_econ_user(guild.id,membro.id); carteira["aura"]=int(carteira.get("aura",0))+valor
+            registrar_transacao(membro.id,"salario",valor,"entrada",f"Salário automático {nome} em {guild.name}",guild.id)
+            try: await membro.send(f"💰 Salário automático recebido: **{_fmt(valor)} Aura Coins** pelo cargo **{nome}** em **{guild.name}**.")
+            except discord.Forbidden: pass
+    cfg["salario_proximo_pagamento"]=agora+periodo*86400
+    salvar_json(ARQUIVO_DADOS,dados_bot)
+
+
+@tasks.loop(hours=1)
+async def verificar_pagamentos_automaticos():
+    for guild in list(bot.guilds):
+        try:
+            await _pagamento_automatico_guild(guild)
+        except Exception as erro:
+            print(f"[SALÁRIOS] Falha no pagamento automático de {guild.id}: {erro}")
+
+
+@verificar_pagamentos_automaticos.before_loop
+async def _antes_pagamentos_automaticos():
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_ready")
+async def _iniciar_pagamentos_automaticos():
+    if not verificar_pagamentos_automaticos.is_running():
+        verificar_pagamentos_automaticos.start()

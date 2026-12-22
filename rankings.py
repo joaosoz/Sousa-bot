@@ -2,6 +2,7 @@
 import bot.sistemas.core as _core
 globals().update({k: v for k, v in vars(_core).items() if not k.startswith("__")})
 
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @bot.tree.command(
     name="top-aura",
     description="Exibe o Top de Aura Coin (1 a 100) Local ou Global com botões < e >",
@@ -21,7 +22,10 @@ async def slash_top_aura(
     escopo: Optional[app_commands.Choice[str]] = None,
     posicao: Optional[app_commands.Range[int, 1, 100]] = 1,
 ):
-    esc = escopo.value if escopo else "local"
+    esc = escopo.value if escopo else ("global" if interaction.guild is None else "local")
+    # Em mensagens diretas, o ranking de Aura Coin é sempre global.
+    if interaction.guild is None:
+        esc = "global"
     pos_ini = int(posicao or 1)
     await enviar_ranking_top5(
         interaction, modo="aura", escopo=esc, posicao_inicial=pos_ini

@@ -87,6 +87,14 @@ async def processar_mensagem_xp(message: discord.Message):
             pass
 
 
+@bot.listen("on_message")
+async def _listener_mensagem_conceder_xp(message: discord.Message):
+    """Concede XP sem substituir o on_message principal do bot."""
+    try:
+        await processar_mensagem_xp(message)
+    except Exception as erro:
+        print(f"[XP] Erro ao processar mensagem: {erro!r}")
+
 
 async def verificar_membros_xp_ausentes():
     """Remove XP somente após confirmar que o usuário não está no servidor."""

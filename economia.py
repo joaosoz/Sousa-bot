@@ -1,7 +1,10 @@
 """Comandos Discord deste módulo. Os comandos são registrados ao importar o arquivo."""
+import datetime
+from discord.ext import tasks
 import bot.sistemas.core as _core
 globals().update({k: v for k, v in vars(_core).items() if not k.startswith("__")})
 
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @bot.tree.command(
     name="saldo", description="Consulta seu saldo ou o de outro membro em Aura Coin"
 )
@@ -18,9 +21,10 @@ async def slash_saldo(
     )
     embed.set_thumbnail(url=alvo.display_avatar.url)
     await interaction.response.send_message(embed=embed)
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @bot.tree.command(name="daily", description="Resgate sua recompensa diária de Aura Coin")
 async def slash_daily(interaction: discord.Interaction):
-    econ = get_econ_user(interaction.guild.id, interaction.user.id)
+    econ = get_econ_user(interaction.guild_id, interaction.user.id)
     hoje = datetime.date.today().isoformat()
 
     if econ.get("last_daily") == hoje:
@@ -32,8 +36,10 @@ async def slash_daily(interaction: discord.Interaction):
 
     valor = random.randint(500, 8000)
     econ["aura"] += valor
-    registrar_transacao(interaction.user.id, "daily_trabalho", valor, "entrada", "Recebeu a recompensa diária", interaction.guild.id)
+    registrar_transacao(interaction.user.id, "daily_trabalho", valor, "entrada", "Recebeu a recompensa diária", interaction.guild_id)
     econ["last_daily"] = hoje
+    econ["daily_aviso_8"] = ""
+    econ["daily_ultima_taxa"] = ""
     salvar_json(ARQUIVO_DADOS, dados_bot)
 
     await interaction.response.send_message(
@@ -499,9 +505,76 @@ class TransacoesView(discord.ui.View):
         self.pagina += 1
         await interaction.response.edit_message(embed=self.montar_embed(), view=self)
 
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 @bot.tree.command(name="transações", description="Consulte o histórico de transações de Aura Coin")
 @app_commands.describe(user="Membro cujo histórico deseja consultar (opcional)")
 async def slash_transacoes(interaction: discord.Interaction, user: Optional[discord.Member] = None):
     alvo = user or interaction.user
     view = TransacoesView(interaction.user.id, alvo.id, alvo.display_name)
     await interaction.response.send_message(embed=view.montar_embed(), view=view)
+
+
+async def _processar_taxas_daily():
+    """Taxa global de inatividade: aviso no dia 8; primeira cobrança no 10; depois a cada 4 dias com aviso no próprio dia."""
+    hoje = datetime.date.today()
+    processados = set()
+    for guild in list(bot.guilds):
+        for membro in list(guild.members):
+            if membro.bot or membro.id in processados:
+                continue
+            processados.add(membro.id)
+            econ = get_econ_user(guild.id, membro.id)
+            ultimo = econ.get("last_daily")
+            if not ultimo:
+                continue
+            try:
+                dias = (hoje - datetime.date.fromisoformat(str(ultimo))).days
+            except (ValueError, TypeError):
+                continue
+            if 8 <= dias < 10 and econ.get("daily_aviso_8") != str(ultimo):
+                try:
+                    await membro.send("⏳ **Aviso do Daily:** você está há 8 dias sem resgatar. Daqui a 2 dias será aplicada uma taxa de 2% sobre seu saldo de Aura Coins.")
+                    econ["daily_aviso_8"] = str(ultimo)
+                    salvar_json(ARQUIVO_DADOS, dados_bot)
+                except discord.Forbidden:
+                    pass
+            if dias < 10:
+                continue
+            ultima_taxa = econ.get("daily_ultima_taxa")
+            if ultima_taxa:
+                try:
+                    dias_desde_taxa = (hoje - datetime.date.fromisoformat(ultima_taxa)).days
+                except (ValueError, TypeError):
+                    dias_desde_taxa = 4
+                if dias_desde_taxa < 4:
+                    continue
+            elif dias < 10:
+                continue
+            saldo = max(0, int(econ.get("aura", 0)))
+            taxa = int(saldo * 0.02)
+            # Aviso e cobrança acontecem juntos a partir da primeira taxação.
+            mensagem = f"⚠️ **Taxa de inatividade do Daily aplicada.** Você está há {dias} dias sem resgatar. Taxa: **{taxa:,} Aura Coins (2%)** sobre seu saldo atual.".replace(",", ".")
+            econ["aura"] = max(0, saldo - taxa)
+            econ["daily_ultima_taxa"] = hoje.isoformat()
+            salvar_json(ARQUIVO_DADOS, dados_bot)
+            registrar_transacao(membro.id, "taxa_inatividade_daily", taxa, "saida", "Taxa de 2% por inatividade no Daily", guild.id)
+            try:
+                await membro.send(mensagem)
+            except discord.Forbidden:
+                pass
+
+
+@tasks.loop(hours=6)
+async def verificar_taxas_daily():
+    await _processar_taxas_daily()
+
+
+@verificar_taxas_daily.before_loop
+async def _antes_verificar_taxas_daily():
+    await bot.wait_until_ready()
+
+
+@bot.listen("on_ready")
+async def _iniciar_verificacao_taxas_daily():
+    if not verificar_taxas_daily.is_running():
+        verificar_taxas_daily.start()

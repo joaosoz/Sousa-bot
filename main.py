@@ -29,7 +29,59 @@ import bot.comandos.equipe
 import bot.comandos.conquistas
 import bot.sistemas.eventos
 import bot.sistemas.eventos_globais
+import bot.sistemas.logs
 import bot.sistemas.xp
+
+# Controle centralizado de acesso aos comandos internos do Sousa Bot.
+# equipe.py/equipe.json continuam exclusivos da equipe de desenvolvimento.
+from bot.sistemas.core import (
+    DONO_BOT_ID, _is_dono_bot, _tem_acesso_comando,
+    _tem_acesso_equipe_ate,
+)
+
+COMANDOS_EXCLUSIVOS_DONO = {
+    "equipe-adicionar", "equipe-editar", "equipe-remover", "equipe-listar",
+    "ger-conquistas", "ger-eventos-categorias", "conquista-desbloquear",
+    "ger-categoria-conquista", "chat-loja", "novos-itens",
+}
+
+# Nível 1 é o mais alto; 7 é o mais baixo. Os níveis pertencem
+# exclusivamente à equipe de desenvolvimento cadastrada em equipe.json.
+COMANDOS_EQUIPE = {
+    "servidores-bot": 7,
+    "servidores-taxa": 7,
+    "criar-background": 2,
+    "tema": 2,
+    "criar-layout": 2,
+    "dar-item": 3,
+    "loja-config": 3,
+    "editar-aura-coin": 3,
+    "drop": 4,
+    "taxar": 3,
+    "reservas": 3,
+    "ger-cupom": 4,
+    "resgatar-reserva": 4,
+}
+
+async def _controle_acesso_global(interaction):
+    """Impede execução de comandos internos mesmo se forem invocados diretamente."""
+    comando = getattr(interaction, "command", None)
+    nome = getattr(comando, "name", "") if comando else ""
+    uid = interaction.user.id
+
+    if _is_dono_bot(uid):
+        return True
+
+    if nome in COMANDOS_EXCLUSIVOS_DONO:
+        return False
+
+    nivel = COMANDOS_EQUIPE.get(nome)
+    if nivel is not None:
+        return _tem_acesso_equipe_ate(uid, nivel)
+
+    return True
+
+discord_bot.tree.interaction_check = _controle_acesso_global
 
 # Módulos recarregáveis. O core não é recarregado para preservar a conexão ativa.
 MODULOS_RECARREGAVEIS = [
@@ -38,7 +90,7 @@ MODULOS_RECARREGAVEIS = [
     "bot.comandos.rankings", "bot.comandos.sorteios", "bot.comandos.tickets",
     "bot.comandos.moderacao", "bot.comandos.utilidades", "bot.comandos.equipe",
     "bot.comandos.conquistas", "bot.sistemas.eventos",
-    "bot.sistemas.eventos_globais", "bot.sistemas.xp",
+    "bot.sistemas.eventos_globais", "bot.sistemas.logs", "bot.sistemas.xp",
 ]
 
 def _modulo_callback(item):
